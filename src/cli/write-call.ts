@@ -13,7 +13,7 @@ import {
 import { CliUsage } from './output.js';
 import type { HttpMethod } from './meta.js';
 import { createHash } from 'crypto';
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'fs';
 import { dirname, resolve as resolvePath } from 'path';
 import { BatchUploadError, commitImageBody, DEFAULT_IMAGE_WAIT_MS, DEFAULT_UPLOAD_CONCURRENCY, getReference, isNetworkError, isTransientError, libraryIdForApp, mapLimit, orderBody, placementBody, reserveImageBody, retryTransient, screenshotLimit, targetOf, uploadImage, uploadImages, validateGroup } from '../programs/assets/library.js';
 import type { UploadedImage } from '../programs/assets/library.js';
@@ -879,10 +879,14 @@ function prepareUploadState(statePath: string | undefined): UploadState {
         }
     }
     try {
-        if (existsSync(statePath)) accessSync(statePath, constants.W_OK);
+        if (existsSync(statePath)) {
+            if (!statSync(statePath).isFile()) throw new Error('不是普通文件');
+            accessSync(statePath, constants.W_OK);
+        }
         let dir = dirname(statePath);
         while (!existsSync(dir)) dir = dirname(dir); // 目录还不存在：检查最近的已存在上级能否建子目录
-        accessSync(dir, constants.W_OK);
+        if (!statSync(dir).isDirectory()) throw new Error(`${dir} 不是目录`);
+        accessSync(dir, constants.W_OK | constants.X_OK);
     } catch (error) {
         throw new CliUsage(`--state 文件 ${statePath} 不可写: ${error instanceof Error ? error.message : String(error)}`);
     }

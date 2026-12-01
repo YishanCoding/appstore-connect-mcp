@@ -481,6 +481,10 @@ describe('screenshot upload batch: --state', () => {
         const r = await runCli(cmd(files(1), ['--state', bad]), { env, transport: { async send() { throw new Error('sent'); } } });
         expect(r.code).toBe(2);
         expect(r.calls).toEqual([]);
+        // 上级是普通文件：同样在任何请求前拒绝
+        const underFile = await runCli(cmd(files(1), ['--state', join(bad, 'sub', 'x.json')]), { env, transport: { async send() { throw new Error('sent'); } } });
+        expect(underFile.code).toBe(2);
+        expect(underFile.calls).toEqual([]);
 
         const s = await sink();
         try {
