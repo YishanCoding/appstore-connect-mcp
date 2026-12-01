@@ -115,6 +115,11 @@ export class AppStoreConnectClient {
         return result.data as T;
     }
 
+    /** 等待 ms；测试注入的 sleep 优先，便于不真实等待。 */
+    public pause(ms: number): Promise<void> {
+        return this.sleep ? this.sleep(ms) : new Promise<void>((resolve) => setTimeout(resolve, ms));
+    }
+
     public async get<T>(path: string, params?: Record<string, any>): Promise<T> {
         return this.request<T>('GET', path, params);
     }

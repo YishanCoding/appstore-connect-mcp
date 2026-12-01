@@ -148,7 +148,7 @@ export function helpText(resource?: string, verb?: string): string {
             ? '可用 reviewSubmissionId、--version-id 或 --app-id 定位；无法唯一定位时拒绝撤审。'
             : '',
         entry.tool.name === 'appstore_upload_screenshots'
-            ? '默认走 App Asset Library，指定 --placement-group；--replace-existing true 会删除旧 placement，属高风险。--legacy 使用已弃用的截图集 API。'
+            ? '默认走 App Asset Library，指定 --placement-group；--replace-existing true 会删除旧 placement，属高风险。--legacy 使用已弃用的截图集 API。\n  并发上传（--concurrency，默认 4），所有图处理完才挂 placement；单张等处理上限 --wait-timeout-seconds（默认 600）。\n  批量上传建议加 --state <文件>：失败后用同一命令重跑只补未完成的图；不加时失败会删掉本次新传的图。'
             : '',
         '参数:',
     ];

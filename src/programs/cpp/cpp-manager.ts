@@ -3,7 +3,7 @@ import { createHash } from 'crypto';
 import { accessSync, constants, readFileSync, statSync } from 'fs';
 import { basename } from 'path';
 import { AppStoreConnectClient } from '../api-client/index.js';
-import { getReference, libraryIdForApp, orderBody, placementBody, screenshotLimit, uploadImage, validateGroup } from '../assets/library.js';
+import { BatchUploadError, getReference, libraryIdForApp, orderBody, placementBody, screenshotLimit, uploadImages, validateGroup } from '../assets/library.js';
 import {
     CppInfo,
     CppLocaleInfo,
@@ -177,11 +177,16 @@ export class CppManager {
             const uploaded: { id: string; state: string; specId: string }[] = [];
             const createdPlacementIds: string[] = [];
             try {
-                for (const file of allShots) {
-                    const image = await uploadImage(this.client, libraryId!, file);
-                    uploaded.push({ id: image.id, state: image.state, specId: image.specId });
-                    validateGroup(reference, 'APP_SCREENSHOT', placementGroup, image.specId);
+                try {
+                    for (const image of await uploadImages(this.client, libraryId!, allShots)) {
+                        uploaded.push({ id: image.id, state: image.state, specId: image.specId });
+                    }
+                } catch (error) {
+                    // 部分成功时也要把已建的图交给下面的回滚删除
+                    if (error instanceof BatchUploadError) for (const id of error.imageIds) uploaded.push({ id, state: 'UNKNOWN', specId: '' });
+                    throw error;
                 }
+                for (const image of uploaded) validateGroup(reference, 'APP_SCREENSHOT', placementGroup, image.specId);
                 for (const image of uploaded) {
                     const placed = await this.client.post<{ data: { id: string } }>('/appAssetLibraryPlacements', placementBody(image.id, target, 'APP_SCREENSHOT', placementGroup));
                     createdPlacementIds.push(placed.data.id);

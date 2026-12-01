@@ -157,17 +157,20 @@ export function registerScreenshotTools(server: McpServer) {
                 imagePaths: z.array(z.string()).min(1).describe('Ordered list of local file paths to upload'),
                 replaceExisting: z.boolean().optional().describe('Replace existing placements in this group; legacy defaults to true (high risk)'),
                 legacy: z.boolean().optional().default(false).describe('Use deprecated screenshot-set API'),
+                concurrency: z.number().int().min(1).max(8).optional().describe('同时上传的图片数（默认 4，1–8）；等 Apple 处理不占名额'),
+                waitTimeoutSeconds: z.number().int().min(10).max(3600).optional().describe('每张图等待 Apple 处理的上限秒数（默认 600）'),
+                state: z.string().optional().describe('续传状态文件路径：记录 文件→图片 id；失败后用同一文件重跑只补未完成的图'),
             }).refine((value) => !!value.appStoreVersionLocalizationId !== !!value.appCustomProductPageLocalizationId,
                 '指定一个版本或 CPP 本地化 ID').refine((value) => !value.legacy || !!value.appStoreVersionLocalizationId,
                 '--legacy 仅支持版本本地化'),
         },
-        async ({ appStoreVersionLocalizationId, appCustomProductPageLocalizationId, screenshotDisplayType, imagePaths, replaceExisting, appId, placementGroup, legacy }) => {
+        async ({ appStoreVersionLocalizationId, appCustomProductPageLocalizationId, screenshotDisplayType, imagePaths, replaceExisting, appId, placementGroup, legacy, concurrency, waitTimeoutSeconds, state }) => {
             const client = makeClient();
             if (!client) return noCredentials();
             try {
                 if (!legacy) {
                     const { runWrite } = await import('../../../cli/write-call.js');
-                    const result = await runWrite(client, 'appstore_upload_screenshots', { appStoreVersionLocalizationId, appCustomProductPageLocalizationId, imagePaths, replaceExisting, appId, placementGroup, legacy }, true);
+                    const result = await runWrite(client, 'appstore_upload_screenshots', { appStoreVersionLocalizationId, appCustomProductPageLocalizationId, imagePaths, replaceExisting, appId, placementGroup, legacy, concurrency, waitTimeoutSeconds, state }, true);
                     return { content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }] };
                 }
                 if (!appStoreVersionLocalizationId) throw new Error('--legacy 仅支持版本本地化');
