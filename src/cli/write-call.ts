@@ -13,7 +13,7 @@ import {
 import { CliUsage } from './output.js';
 import type { HttpMethod } from './meta.js';
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
 import { dirname, resolve as resolvePath } from 'path';
 import { BatchUploadError, commitImageBody, DEFAULT_IMAGE_WAIT_MS, DEFAULT_UPLOAD_CONCURRENCY, getReference, isNetworkError, isTransientError, libraryIdForApp, mapLimit, orderBody, placementBody, reserveImageBody, retryTransient, screenshotLimit, targetOf, uploadImage, uploadImages, validateGroup } from '../programs/assets/library.js';
 import type { UploadedImage } from '../programs/assets/library.js';
@@ -805,22 +805,32 @@ async function uploadLibraryScreenshots(ctx: Ctx, args: Record<string, any>) {
         throw new CliUsage(`${detail}；共 ${invalid.length} 张规格不符，未改动任何 placement；已删除图片 ${cleanup.deleted.join(', ') || '无'}${cleanup.leftover.length ? `，未删掉 ${cleanup.leftover.join(', ')}` : ''}`);
     }
     // 所有新图都处理完才动现有 placement
-    const ids: string[] = args.replaceExisting ? [] : existing.map((item) => item.id);
+    const uploadedIds = new Set(uploaded.map((image) => image.id));
+    // 与本批无关的旧 placement 保持在前；本批的（续传复用的 + 新建的）严格按 --image-paths 顺序排在后面
+    const otherExistingIds = args.replaceExisting ? []
+        : existing.filter((item) => !uploadedIds.has(item.relationships?.image?.data?.id)).map((item) => item.id);
+    const ids: string[] = [];
     const deletedPlacementIds: string[] = [];
     const createdPlacementIds: string[] = [];
+    const placedByImage = new Map<string, string>();
     const toPlace = args.replaceExisting ? uploaded : uploaded.filter((image) => !existingByImage.has(image.id));
+    // 回查认领时排除：调用前已有的 + 本批已建/已认领的
+    const claimed = new Set<string>(args.replaceExisting ? [] : existingIds);
     try {
         if (args.replaceExisting) for (const item of existing) {
             await ctx.client!.delete(`/appAssetLibraryPlacements/${enc(item.id)}`);
             deletedPlacementIds.push(item.id);
         }
-        const placed = await mapLimit(toPlace, concurrency, async (image) => {
-            const id = await createPlacementOnce(ctx.client!, path, image.id, target, args.placementGroup,
-                args.replaceExisting ? new Set() : existingIds);
+        await mapLimit(toPlace, concurrency, async (image) => {
+            const id = await createPlacementOnce(ctx.client!, path, image.id, target, args.placementGroup, claimed);
             createdPlacementIds.push(id);
-            return id;
+            placedByImage.set(image.id, id);
         });
-        ids.push(...placed);
+        ids.push(...otherExistingIds);
+        for (const image of uploaded) {
+            const id = (args.replaceExisting ? undefined : existingByImage.get(image.id)) ?? placedByImage.get(image.id);
+            if (id) ids.push(id);
+        }
         await retryTransient(() => ctx.client!.post('/appAssetLibraryPlacementOrderingRequests', orderBody(ids, target, args.placementGroup)),
             (ms) => ctx.client!.pause(ms));
     } catch (error) {
@@ -850,7 +860,7 @@ function fingerprint(file: string): string {
     return createHash('sha256').update(readFileSync(file)).digest('hex');
 }
 
-/** 读取并校验 --state；父目录不存在就建；写一次确认可写。都在任何网络请求之前。 */
+/** 读取并校验 --state，确认将来写得进去；不在这里创建或改写任何文件（预检无副作用）。 */
 function prepareUploadState(statePath: string | undefined): UploadState {
     const empty: UploadState = { version: 2, images: {} };
     if (!statePath) return empty;
@@ -869,8 +879,10 @@ function prepareUploadState(statePath: string | undefined): UploadState {
         }
     }
     try {
-        mkdirSync(dirname(statePath), { recursive: true });
-        saveUploadState(statePath, state);
+        if (existsSync(statePath)) accessSync(statePath, constants.W_OK);
+        let dir = dirname(statePath);
+        while (!existsSync(dir)) dir = dirname(dir); // 目录还不存在：检查最近的已存在上级能否建子目录
+        accessSync(dir, constants.W_OK);
     } catch (error) {
         throw new CliUsage(`--state 文件 ${statePath} 不可写: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -879,6 +891,7 @@ function prepareUploadState(statePath: string | undefined): UploadState {
 
 function saveUploadState(statePath: string | undefined, state: UploadState) {
     if (!statePath) return;
+    mkdirSync(dirname(statePath), { recursive: true });
     // 临时文件名带 pid 和随机串：多个进程误用同一文件时不会互删临时文件（仍建议一个语言一个文件）
     const tmp = `${statePath}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
     writeFileSync(tmp, JSON.stringify(state, null, 1));
@@ -900,22 +913,24 @@ async function deleteImagesQuietly(client: AppStoreConnectClient, imageIds: stri
  * （排除调用前就存在的 placement），没挂上才再发；最后一次失败前也查一次。
  */
 async function createPlacementOnce(client: AppStoreConnectClient, path: string, imageId: string, target: Record<string, any>,
-    group: string, existingIds: Set<string>): Promise<string> {
+    group: string, claimed: Set<string>): Promise<string> {
     const sleep = (ms: number) => client.pause(ms);
     const lookup = async () => {
         const found = await retryTransient(() => client.getAllPages<any>(path,
-            { 'filter[placementType]': 'APP_SCREENSHOT', 'filter[placementGroup]': group, 'filter[image]': imageId }), sleep, 3, isNetworkError);
-        return found.find((item) => item?.id && !existingIds.has(item.id))?.id as string | undefined;
+            { 'filter[placementType]': 'APP_SCREENSHOT', 'filter[placementGroup]': group, 'filter[image]': imageId, include: 'image' }), sleep, 3, isNetworkError);
+        // 只认图片确实是这张、且没被别人认领的 placement
+        return found.find((item) => item?.id && !claimed.has(item.id) && item.relationships?.image?.data?.id === imageId)?.id as string | undefined;
     };
     for (let attempt = 0; ; attempt++) {
         try {
             const created = await client.post<any>('/appAssetLibraryPlacements', placementBody(imageId, target, 'APP_SCREENSHOT', group));
+            claimed.add(created.data.id);
             return created.data.id;
         } catch (error) {
             if (!isTransientError(error)) throw error;
             await sleep(2000 * 2 ** attempt);
             const found = await lookup();
-            if (found) return found;
+            if (found) { claimed.add(found); return found; }
             if (attempt >= 2) throw error;
         }
     }

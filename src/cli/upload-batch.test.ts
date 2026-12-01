@@ -211,7 +211,7 @@ describe('screenshot upload batch: retries', () => {
                 hook: (call, world) => {
                     // 模拟 filter[image] 没生效：回查结果里也带着旧的 P-OLD
                     if (call.method === 'GET' && call.url.endsWith('/placements') && (call.params as any)?.['filter[image]']) {
-                        return ok(world.placements.map((p) => ({ id: p.id })));
+                        return ok(world.placements.map((p) => ({ id: p.id, relationships: { image: { data: { type: 'appAssetLibraryImages', id: p.image } } } })));
                     }
                     if (call.url === '/appAssetLibraryPlacements' && call.method === 'POST' && !dropped) {
                         dropped = true;
@@ -228,6 +228,53 @@ describe('screenshot upload batch: retries', () => {
             expect(r.code).toBe(0);
             expect(count(w.calls, 'POST', '/appAssetLibraryPlacements')).toBe(1);
             expect(JSON.parse(r.stdout).orderedPlacementIds).toEqual(['P-OLD', 'P-LOST-IMAGE-1']);
+        } finally { await s.stop(); }
+    });
+
+    test('lookup never claims a placement of another image created by a parallel worker', async () => {
+        const s = await sink();
+        try {
+            let failed = false;
+            const { transport, w } = apple(s.url, { hook: (call, world) => {
+                if (call.method === 'GET' && call.url.endsWith('/placements') && (call.params as any)?.['filter[image]']) {
+                    return ok(world.placements.map((p) => ({ id: p.id, relationships: { image: { data: { type: 'appAssetLibraryImages', id: p.image } } } })));
+                }
+                if (call.url === '/appAssetLibraryPlacements' && (call.data as any).data.relationships.image.data.id === 'IMAGE-2' && !failed) { failed = true; return fail(503); }
+                return undefined;
+            } });
+            const r = await runCli(cmd(files(2), ['--concurrency', '2']), { env, transport, sleep: noSleep });
+            expect(r.stderr).toBe('');
+            expect(r.code).toBe(0);
+            expect(w.placements.map((p) => p.image).sort()).toEqual(['IMAGE-1', 'IMAGE-2']);
+            const ordered = JSON.parse(r.stdout).orderedPlacementIds as string[];
+            expect(ordered.map((id) => w.placements.find((p) => p.id === id)!.image)).toEqual(['IMAGE-1', 'IMAGE-2']);
+        } finally { await s.stop(); }
+    });
+
+    test('polling backs off 2s → 3s → 4.5s → 6.75s → 10s', async () => {
+        const s = await sink();
+        try {
+            const sleeps: number[] = [];
+            const { transport } = apple(s.url, { readyAfter: { 1: 7 } });
+            const r = await runCli(cmd(files(1)), { env, transport, sleep: async (ms) => { sleeps.push(ms); } });
+            expect(r.code).toBe(0);
+            expect(sleeps).toEqual([2000, 3000, 4500, 6750, 10000, 10000]);
+        } finally { await s.stop(); }
+    });
+
+    test('commit retried after a lost response accepts 409 once the image left AWAITING_UPLOAD', async () => {
+        const s = await sink();
+        try {
+            let patches = 0;
+            const { transport, w } = apple(s.url, { hook: (call) => {
+                if (call.method === 'PATCH') { patches++; return patches === 1 ? fail(503) : fail(409); }
+                return undefined;
+            } });
+            const r = await runCli(cmd(files(1)), { env, transport, sleep: noSleep });
+            expect(r.stderr).toBe('');
+            expect(r.code).toBe(0);
+            expect(patches).toBe(2);
+            expect(count(w.calls, 'DELETE', /IMAGE/)).toBe(0);
         } finally { await s.stop(); }
     });
 });
@@ -367,6 +414,63 @@ describe('screenshot upload batch: --state', () => {
             expect(r2.code).toBe(0);
             expect(second.w.placements.map((p) => p.image)).toEqual(['IMAGE-1', 'IMAGE-2']);
             expect(JSON.parse(r2.stdout).reusedPlacementIds).toEqual(['P1-IMAGE-1']);
+        } finally { await s.stop(); }
+    });
+
+    test('rerun after a parallel partial failure keeps --image-paths order', async () => {
+        const s = await sink();
+        try {
+            const paths = files(3);
+            const state = stateFile();
+            const first = apple(s.url, { placements: [{ id: 'P-OLD', image: 'IMAGE-OLD' }], hook: (call) => {
+                if (call.url === '/appAssetLibraryPlacements' && (call.data as any).data.relationships.image.data.id === 'IMAGE-1') return fail(409);
+                return undefined;
+            } });
+            const r1 = await runCli(cmd(paths, ['--state', state, '--concurrency', '3']), { env, transport: first.transport, sleep: noSleep });
+            expect(r1.code).not.toBe(0);
+            const second = apple(s.url, { placements: first.w.placements });
+            const r2 = await runCli(cmd(paths, ['--state', state]), { env, transport: second.transport, sleep: noSleep });
+            expect(r2.stderr).toBe('');
+            expect(r2.code).toBe(0);
+            const ordered = JSON.parse(r2.stdout).orderedPlacementIds as string[];
+            expect(ordered.map((id) => second.w.placements.find((p) => p.id === id)!.image)).toEqual(['IMAGE-OLD', 'IMAGE-1', 'IMAGE-2', 'IMAGE-3']);
+        } finally { await s.stop(); }
+    });
+
+    test('a FAILED image from the state file is uploaded again', async () => {
+        const s = await sink();
+        try {
+            const paths = files(1);
+            const state = stateFile();
+            const r1 = await runCli(cmd(paths, ['--state', state]), { env, transport: apple(s.url).transport, sleep: noSleep });
+            expect(r1.code).toBe(0);
+            const second = apple(s.url, { startImage: 10, hook: (call) => (call.method === 'GET' && call.url === '/appAssetLibraryImages/IMAGE-1'
+                ? ok({ id: 'IMAGE-1', attributes: { state: 'FAILED' } }) : undefined) });
+            const r2 = await runCli(cmd(paths, ['--state', state, '--replace-existing', 'true', '--confirm', 'APP']), { env, transport: second.transport, sleep: noSleep });
+            expect(r2.stderr).toBe('');
+            expect(r2.code).toBe(0);
+            expect(second.w.reserves).toBe(1);
+            expect(JSON.parse(readFileSync(state, 'utf8')).images[paths[0]!].imageId).toBe('IMAGE-11');
+        } finally { await s.stop(); }
+    });
+
+    test('a failed preflight leaves no state file behind and does not touch another library\'s file', async () => {
+        const s = await sink();
+        try {
+            const fresh = stateFile();
+            const { transport } = apple(s.url);
+            const r = await runCli(['screenshot', 'upload', '--app-id', 'WRONG', '--app-custom-product-page-localization-id', 'LOC', '--placement-group', group,
+                '--image-paths', JSON.stringify(files(1)), '--state', fresh, '--yes'], { env, transport, sleep: noSleep });
+            expect(r.code).toBe(2);
+            expect(existsSync(fresh)).toBe(false);
+            expect(existsSync(join(fresh, '..'))).toBe(false);
+
+            const other = join(mkdtempSync(join(tmpdir(), 'state-other-')), 'other.json');
+            const content = JSON.stringify({ version: 2, libraryId: 'OTHER-LIB', images: {} });
+            writeFileSync(other, content);
+            const r2 = await runCli(cmd(files(1), ['--state', other]), { env, transport: apple(s.url).transport, sleep: noSleep });
+            expect(r2.code).toBe(2);
+            expect(readFileSync(other, 'utf8')).toBe(content);
         } finally { await s.stop(); }
     });
 
