@@ -12,9 +12,10 @@ import {
 } from '../mcp/tools/versions/screenshots.js';
 import { CliUsage } from './output.js';
 import type { HttpMethod } from './meta.js';
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'fs';
-import { resolve as resolvePath } from 'path';
-import { BatchUploadError, commitImageBody, DEFAULT_IMAGE_WAIT_MS, DEFAULT_UPLOAD_CONCURRENCY, getReference, isTransientError, libraryIdForApp, mapLimit, orderBody, placementBody, reserveImageBody, retryTransient, screenshotLimit, targetOf, uploadImage, uploadImages, validateGroup } from '../programs/assets/library.js';
+import { createHash } from 'crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
+import { dirname, resolve as resolvePath } from 'path';
+import { BatchUploadError, commitImageBody, DEFAULT_IMAGE_WAIT_MS, DEFAULT_UPLOAD_CONCURRENCY, getReference, isNetworkError, isTransientError, libraryIdForApp, mapLimit, orderBody, placementBody, reserveImageBody, retryTransient, screenshotLimit, targetOf, uploadImage, uploadImages, validateGroup } from '../programs/assets/library.js';
 import type { UploadedImage } from '../programs/assets/library.js';
 
 export interface Step {
@@ -701,6 +702,9 @@ async function uploadLibraryScreenshots(ctx: Ctx, args: Record<string, any>) {
         appCustomProductPageLocalizationId: args.appCustomProductPageLocalizationId };
     const t = targetOf(target);
     const path = `/${t.type}/${enc(t.id)}/placements`;
+    const concurrency = clampInt(args.concurrency, DEFAULT_UPLOAD_CONCURRENCY, 1, 8, '--concurrency');
+    const timeoutMs = clampInt(args.waitTimeoutSeconds, DEFAULT_IMAGE_WAIT_MS / 1000, 10, 3600, '--wait-timeout-seconds') * 1000;
+    const listParams = { 'filter[placementType]': 'APP_SCREENSHOT', 'filter[placementGroup]': args.placementGroup, sort: 'placementGroupPosition', include: 'image' };
     if (!ctx.execute) {
         ctx.steps.push({ method: 'GET', path: `/${t.type}/${enc(t.id)}`, body: null, params: { include: t.key === 'appStoreVersionLocalization' ? 'appStoreVersion' : 'appCustomProductPageVersion' } });
         if (t.key === 'appStoreVersionLocalization') ctx.steps.push({ method: 'GET', path: '/appStoreVersions/{appStoreVersionId}', body: null, params: { include: 'app' } });
@@ -710,44 +714,68 @@ async function uploadLibraryScreenshots(ctx: Ctx, args: Record<string, any>) {
         }
         ctx.steps.push({ method: 'GET', path: '/apps/{appId}/assetLibrary', body: null });
         ctx.steps.push({ method: 'GET', path: '/appAssetLibraryRefData', body: null });
-        ctx.steps.push({ method: 'GET', path, body: null, params: { 'filter[placementType]': 'APP_SCREENSHOT', 'filter[placementGroup]': args.placementGroup, sort: 'placementGroupPosition' } });
-        if (args.replaceExisting) ctx.steps.push({ method: 'DELETE', path: '/appAssetLibraryPlacements/{existingId}', body: null, note: '每个现有 placement' });
+        ctx.steps.push({ method: 'GET', path, body: null, params: listParams });
+        // 实际顺序：先全部上传并等处理完（并发 concurrency），再删旧 placement、挂新 placement、排序
         for (const file of args.imagePaths) {
-            ctx.steps.push({ method: 'POST', path: '/appAssetLibraryImages', body: reserveImageBody('{assetLibraryId}', file) });
+            ctx.steps.push({ method: 'POST', path: '/appAssetLibraryImages', body: reserveImageBody('{assetLibraryId}', file), note: `并发上传，最多 ${concurrency} 张同时进行` });
             ctx.steps.push(plannedUploadStep());
             ctx.steps.push({ method: 'PATCH', path: '/appAssetLibraryImages/{reservedId}', body: commitImageBody('{reservedId}') });
-            ctx.steps.push({ method: 'GET', path: '/appAssetLibraryImages/{reservedId}', body: null, note: '轮询直到处理完成' });
+            ctx.steps.push({ method: 'GET', path: '/appAssetLibraryImages/{reservedId}', body: null, note: `轮询直到处理完成，最多 ${timeoutMs / 1000} 秒` });
+        }
+        if (args.replaceExisting) ctx.steps.push({ method: 'DELETE', path: '/appAssetLibraryPlacements/{existingId}', body: null, note: '所有新图处理完后，删每个现有 placement' });
+        for (let i = 0; i < args.imagePaths.length; i++) {
             ctx.steps.push({ method: 'POST', path: '/appAssetLibraryPlacements', body: placementBody('{reservedId}', target, 'APP_SCREENSHOT', args.placementGroup) });
         }
         ctx.steps.push({ method: 'POST', path: '/appAssetLibraryPlacementOrderingRequests', body: orderBody(['{existingOrCreatedPlacementIds}'], target, args.placementGroup) });
         return;
     }
+    // --state 在任何网络请求前校验（格式、目录可写），避免上传完才发现写不了
+    const statePath = typeof args.state === 'string' && args.state ? resolvePath(args.state) : undefined;
+    const state = prepareUploadState(statePath);
+    const files = (args.imagePaths as string[]).map((file) => resolvePath(file));
+    const fingerprints = Object.fromEntries(files.map((file) => [file, fingerprint(file)]));
+
     const appId = await appForTarget(ctx.client!, target);
     if (args.appId && args.appId !== appId) throw new CliUsage(`--app-id ${args.appId} 与本地化所属 app ${appId} 不一致`);
     const libraryId = await libraryIdForApp(ctx.client!, appId);
+    if (state.libraryId && state.libraryId !== libraryId) {
+        throw new CliUsage(`--state 文件属于素材库 ${state.libraryId}，不是本 app 的 ${libraryId}；每个 app/语言用单独的 state 文件`);
+    }
+    state.libraryId = libraryId;
+    // 只复用内容没变的图：文件改过就当新图重传
+    const known: Record<string, string> = {};
+    for (const file of files) {
+        const entry = state.images[file];
+        if (entry && entry.sha256 === fingerprints[file]) known[file] = entry.imageId;
+    }
     const reference = await getReference(ctx.client!);
     try { validateGroup(reference, 'APP_SCREENSHOT', args.placementGroup); }
     catch (error) { throw new CliUsage(error instanceof Error ? error.message : String(error)); }
-    const existing = await ctx.client!.getAllPages<any>(path, { 'filter[placementType]': 'APP_SCREENSHOT', 'filter[placementGroup]': args.placementGroup, sort: 'placementGroupPosition' });
+    const existing = await ctx.client!.getAllPages<any>(path, listParams);
+    const existingIds = new Set<string>(existing.map((item) => item.id));
+    const existingByImage = new Map<string, string>();
+    for (const item of existing) {
+        const imageId = item.relationships?.image?.data?.id;
+        if (imageId) existingByImage.set(imageId, item.id);
+    }
     const feature = t.key === 'appStoreVersionLocalization' ? 'APP_STORE_VERSIONS' : 'CUSTOM_PRODUCT_PAGES';
     let maxCount: number;
     try { maxCount = screenshotLimit(reference, feature, args.placementGroup); }
     catch (error) { throw new CliUsage(error instanceof Error ? error.message : String(error)); }
-    const targetCount = (args.replaceExisting ? 0 : existing.length) + args.imagePaths.length;
+    // 续传时已挂在本组的图不再新建 placement，也不重复计数
+    const alreadyPlaced = args.replaceExisting ? 0 : files.filter((file) => known[file] && existingByImage.has(known[file]!)).length;
+    const targetCount = (args.replaceExisting ? 0 : existing.length) + files.length - alreadyPlaced;
     if (targetCount > maxCount) {
-        throw new CliUsage(`该 group 最多 ${maxCount} 张截图；当前 ${existing.length} 张，本次 ${args.imagePaths.length} 张。可使用 --replace-existing true`);
+        throw new CliUsage(`该 group 最多 ${maxCount} 张截图；当前 ${existing.length} 张，本次 ${files.length} 张。可使用 --replace-existing true`);
     }
-    const concurrency = clampInt(args.concurrency, DEFAULT_UPLOAD_CONCURRENCY, 1, 8);
-    const timeoutMs = clampInt(args.waitTimeoutSeconds, DEFAULT_IMAGE_WAIT_MS / 1000, 10, 3600) * 1000;
-    const statePath = typeof args.state === 'string' && args.state ? resolvePath(args.state) : undefined;
-    const state = loadUploadState(statePath);
-    const files = (args.imagePaths as string[]).map((file) => resolvePath(file));
+    saveUploadState(statePath, state);
+
     const started = Date.now();
     let uploaded: UploadedImage[];
     try {
         uploaded = await uploadImages(ctx.client!, libraryId, files, {
-            concurrency, timeoutMs, known: state.images,
-            onUploaded: (file, imageId) => { state.images[file] = imageId; saveUploadState(statePath, state); },
+            concurrency, timeoutMs, known,
+            onUploaded: (file, imageId) => { state.images[file] = { imageId, sha256: fingerprints[file]! }; saveUploadState(statePath, state); },
         });
     } catch (error) {
         if (!(error instanceof BatchUploadError)) throw error;
@@ -761,21 +789,34 @@ async function uploadLibraryScreenshots(ctx: Ctx, args: Record<string, any>) {
                     hint: '加 --state <文件> 可在失败后续传，不必整组重传' }) }));
     }
     const uploadMs = Date.now() - started;
-    for (const image of uploaded) {
-        try { validateGroup(reference, 'APP_SCREENSHOT', args.placementGroup, image.specId); }
-        catch (error) { throw new CliUsage(error instanceof Error ? error.message : String(error)); }
+    const invalid = uploaded.filter((image) => {
+        try { validateGroup(reference, 'APP_SCREENSHOT', args.placementGroup, image.specId); return false; }
+        catch { return true; }
+    });
+    if (invalid.length) {
+        // 规格不符的图没用：删掉并从 state 移除；没有 --state 时整批新图都删
+        const drop = statePath ? invalid.map((image) => image.id) : uploaded.map((image) => image.id).filter((id) => !existingByImage.has(id));
+        const cleanup = await deleteImagesQuietly(ctx.client!, drop);
+        for (const [file, entry] of Object.entries(state.images)) if (cleanup.deleted.includes(entry.imageId)) delete state.images[file];
+        saveUploadState(statePath, state);
+        let detail = '';
+        try { validateGroup(reference, 'APP_SCREENSHOT', args.placementGroup, invalid[0]!.specId); }
+        catch (error) { detail = error instanceof Error ? error.message : String(error); }
+        throw new CliUsage(`${detail}；共 ${invalid.length} 张规格不符，未改动任何 placement；已删除图片 ${cleanup.deleted.join(', ') || '无'}${cleanup.leftover.length ? `，未删掉 ${cleanup.leftover.join(', ')}` : ''}`);
     }
-    // 所有新图都处理完才动现有 placement：一组要么整组换上，要么保持原样
+    // 所有新图都处理完才动现有 placement
     const ids: string[] = args.replaceExisting ? [] : existing.map((item) => item.id);
     const deletedPlacementIds: string[] = [];
     const createdPlacementIds: string[] = [];
+    const toPlace = args.replaceExisting ? uploaded : uploaded.filter((image) => !existingByImage.has(image.id));
     try {
         if (args.replaceExisting) for (const item of existing) {
             await ctx.client!.delete(`/appAssetLibraryPlacements/${enc(item.id)}`);
             deletedPlacementIds.push(item.id);
         }
-        const placed = await mapLimit(uploaded, concurrency, async (image) => {
-            const id = await createPlacementOnce(ctx.client!, path, image.id, target, args.placementGroup);
+        const placed = await mapLimit(toPlace, concurrency, async (image) => {
+            const id = await createPlacementOnce(ctx.client!, path, image.id, target, args.placementGroup,
+                args.replaceExisting ? new Set() : existingIds);
             createdPlacementIds.push(id);
             return id;
         });
@@ -785,41 +826,61 @@ async function uploadLibraryScreenshots(ctx: Ctx, args: Record<string, any>) {
     } catch (error) {
         throw new Error(JSON.stringify({ message: `挂载 placement 失败: ${error instanceof Error ? error.message : String(error)}`,
             deletedPlacementIds, createdPlacementIds, imageIds: uploaded.map((image) => image.id),
-            hint: args.replaceExisting ? '旧 placement 可能已删；用 --state 重跑同一命令（加 --replace-existing true）会复用已传图片并补齐'
-                : '用 placement list 核对后，可删掉 createdPlacementIds 再用 --state 重跑' }));
+            hint: statePath
+                ? `图片已记录在 ${statePath}，重跑同一命令会复用已传图片${args.replaceExisting ? '并重新整组替换' : '，已挂上的不会重复挂'}`
+                : '图片未记录续传信息；用 placement list 核对后处理，下次批量上传建议加 --state' }));
     }
-    if (statePath) { state.placed = { ...(state.placed ?? {}), [`${path}#${args.placementGroup}`]: ids }; saveUploadState(statePath, state); }
     return { success: true, appId, uploaded: uploaded.map((image) => ({ id: image.id, state: image.state, specId: image.specId })),
-        createdPlacementIds: ids.slice(ids.length - uploaded.length), orderedPlacementIds: ids, placementGroup: args.placementGroup,
+        createdPlacementIds, orderedPlacementIds: ids, placementGroup: args.placementGroup,
         ...(deletedPlacementIds.length ? { deletedPlacementIds } : {}),
+        ...(uploaded.length !== toPlace.length ? { reusedPlacementIds: uploaded.filter((image) => existingByImage.has(image.id)).map((image) => existingByImage.get(image.id)) } : {}),
         timings: { uploadAndProcessMs: uploadMs, totalMs: Date.now() - started, concurrency } };
 }
 
-function clampInt(value: unknown, fallback: number, min: number, max: number): number {
-    const n = typeof value === 'number' ? value : value === undefined ? fallback : Number(value);
-    if (!Number.isInteger(n) || n < min || n > max) {
-        if (value === undefined) return fallback;
-        throw new CliUsage(`取值应为 ${min}–${max} 的整数，收到 ${String(value)}`);
-    }
+function clampInt(value: unknown, fallback: number, min: number, max: number, flag: string): number {
+    if (value === undefined) return fallback;
+    const n = typeof value === 'number' ? value : Number(value);
+    if (!Number.isInteger(n) || n < min || n > max) throw new CliUsage(`${flag} 取值应为 ${min}–${max} 的整数，收到 ${String(value)}`);
     return n;
 }
 
-type UploadState = { version: 1; images: Record<string, string>; placed?: Record<string, string[]> };
+type UploadState = { version: 2; libraryId?: string; images: Record<string, { imageId: string; sha256: string }> };
 
-function loadUploadState(statePath: string | undefined): UploadState {
-    if (!statePath || !existsSync(statePath)) return { version: 1, images: {} };
-    try {
-        const parsed = JSON.parse(readFileSync(statePath, 'utf8'));
-        if (parsed?.version !== 1 || typeof parsed.images !== 'object') throw new Error('格式不对');
-        return parsed as UploadState;
-    } catch (error) {
-        throw new CliUsage(`--state 文件 ${statePath} 无法读取: ${error instanceof Error ? error.message : String(error)}`);
+function fingerprint(file: string): string {
+    return createHash('sha256').update(readFileSync(file)).digest('hex');
+}
+
+/** 读取并校验 --state；父目录不存在就建；写一次确认可写。都在任何网络请求之前。 */
+function prepareUploadState(statePath: string | undefined): UploadState {
+    const empty: UploadState = { version: 2, images: {} };
+    if (!statePath) return empty;
+    let state = empty;
+    if (existsSync(statePath)) {
+        try {
+            const parsed = JSON.parse(readFileSync(statePath, 'utf8'));
+            const images = parsed?.images;
+            if (parsed?.version !== 2 || !images || typeof images !== 'object' || Array.isArray(images)
+                || Object.values(images).some((v: any) => !v || typeof v.imageId !== 'string' || typeof v.sha256 !== 'string')) {
+                throw new Error('格式不对（需要 version 2 与 images: {文件: {imageId, sha256}}）');
+            }
+            state = parsed as UploadState;
+        } catch (error) {
+            throw new CliUsage(`--state 文件 ${statePath} 无法使用: ${error instanceof Error ? error.message : String(error)}`);
+        }
     }
+    try {
+        mkdirSync(dirname(statePath), { recursive: true });
+        saveUploadState(statePath, state);
+    } catch (error) {
+        throw new CliUsage(`--state 文件 ${statePath} 不可写: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return state;
 }
 
 function saveUploadState(statePath: string | undefined, state: UploadState) {
     if (!statePath) return;
-    const tmp = `${statePath}.tmp`;
+    // 临时文件名带 pid 和随机串：多个进程误用同一文件时不会互删临时文件（仍建议一个语言一个文件）
+    const tmp = `${statePath}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
     writeFileSync(tmp, JSON.stringify(state, null, 1));
     renameSync(tmp, statePath);
 }
@@ -835,18 +896,27 @@ async function deleteImagesQuietly(client: AppStoreConnectClient, imageIds: stri
 }
 
 /**
- * POST placement 不是幂等的：只在瞬时错误（响应丢失）后先查这张图是否已挂上，没挂上才再发一次。
+ * POST placement 不是幂等的：遇可重试错误（可能是响应丢失）先按 filter[image] 查这张图是否已挂上
+ * （排除调用前就存在的 placement），没挂上才再发；最后一次失败前也查一次。
  */
-async function createPlacementOnce(client: AppStoreConnectClient, path: string, imageId: string, target: Record<string, any>, group: string): Promise<string> {
+async function createPlacementOnce(client: AppStoreConnectClient, path: string, imageId: string, target: Record<string, any>,
+    group: string, existingIds: Set<string>): Promise<string> {
+    const sleep = (ms: number) => client.pause(ms);
+    const lookup = async () => {
+        const found = await retryTransient(() => client.getAllPages<any>(path,
+            { 'filter[placementType]': 'APP_SCREENSHOT', 'filter[placementGroup]': group, 'filter[image]': imageId }), sleep, 3, isNetworkError);
+        return found.find((item) => item?.id && !existingIds.has(item.id))?.id as string | undefined;
+    };
     for (let attempt = 0; ; attempt++) {
         try {
             const created = await client.post<any>('/appAssetLibraryPlacements', placementBody(imageId, target, 'APP_SCREENSHOT', group));
             return created.data.id;
         } catch (error) {
-            if (attempt >= 2 || !isTransientError(error)) throw error;
-            await client.pause(2000 * 2 ** attempt);
-            const found = await client.getAllPages<any>(path, { 'filter[placementType]': 'APP_SCREENSHOT', 'filter[placementGroup]': group, 'filter[image]': imageId });
-            if (found[0]?.id) return found[0].id;
+            if (!isTransientError(error)) throw error;
+            await sleep(2000 * 2 ** attempt);
+            const found = await lookup();
+            if (found) return found;
+            if (attempt >= 2) throw error;
         }
     }
 }

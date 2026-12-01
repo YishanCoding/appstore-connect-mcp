@@ -111,6 +111,13 @@ ascli cpp create --app-id <app-id> --name 'Campaign' --promotional-text 'Text' -
 
 `screenshot upload --replace-existing true` 会先处理新图片，再移除该 group 的旧 placement，随后放置并排序新截图；执行时需 `--yes --confirm <app-id>`。不带该 flag 时，旧 placement 保留，新截图排在后面。预览视频只读；本命令不上传视频。旧截图集仅通过 `screenshot upload --legacy --screenshot-display-type <old-type>` 使用；`screenshot-set list/delete` 仍可调用，但都会输出 deprecated 提示。
 
+批量上传（2026-12）：一组图按 `--concurrency`（默认 4，1–8）并发上传，等 Apple 处理不占上传名额；所有图处理完、规格校验通过后才删旧/挂新 placement，顺序按 `--image-paths`。单张等处理上限 `--wait-timeout-seconds`（默认 600）。建议加 `--state <文件>`（每个 app/语言/group 用单独文件）：记录 文件→图片 id 与 sha256，失败后用同一命令重跑只补未完成的图，改过内容的文件会重传，已挂上的不会重复挂；不加 `--state` 时失败会删除本次新传的图。输出的 `timings` 给出上传+处理耗时。
+
+```bash
+ascli screenshot upload --app-custom-product-page-localization-id <id> --placement-group IPHONE_DYNAMIC_ISLAND_LARGE_PROFILE \
+  --image-paths '["/path/01.png","/path/02.png"]' --concurrency 4 --state /path/state-ja-iphone.json --yes
+```
+
 `cpp create` 在创建前读取 Apple reference data，校验 group 与 `CUSTOM_PRODUCT_PAGES` 的每组截图上限，再上传图片、创建 CPP 本地化 placement 并排序。默认 group 对应旧 `APP_IPHONE_65`；可用 `--placement-group` 选择其他合法 group。输出包含 `uploaded` 和 `createdPlacementIds`。`cpp create --legacy` 才走已弃用的截图集流程，输出仍包含 `screenshotSetId`。已有 CPP 可用上面的 `screenshot upload --app-custom-product-page-localization-id` 追加；替换旧截图用 `--replace-existing true --yes --confirm <app-id>`，会删除该 group 的旧 placement。
 
 `user invite` 和 `user update-roles` 不再接受 `ACCESS_TO_REPORTS`。Apple 已弃用此附加权限；按实际报表需要选择 `FINANCE`（财务报表）或 `SALES`（销售与分析），两者均不是一对一替代。

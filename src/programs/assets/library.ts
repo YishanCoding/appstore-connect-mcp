@@ -111,45 +111,87 @@ export class BatchUploadError extends Error {
     }
 }
 
-/** 网络层错误（无 HTTP 响应）、429、5xx 才值得重试。 */
-export function isTransientError(error: unknown): boolean {
-    const e = error as { response?: { status?: number }; status?: number; code?: string; message?: string } | undefined;
-    const status = e?.response?.status ?? (typeof e?.status === 'number' && e.status > 0 ? e.status : undefined);
-    if (status !== undefined) return status === 429 || status >= 500;
-    if (e && typeof e === 'object' && 'status' in e && e.status === 0) return true;
-    return /socket|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|timeout|network|closed unexpectedly/i
-        .test(`${e?.code ?? ''} ${e?.message ?? String(error)}`);
+const NETWORK_CODES = /^(ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|ERR_NETWORK|ERR_SOCKET_CONNECTION_TIMEOUT|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT)$/;
+
+function httpStatusOf(error: unknown): number | undefined {
+    const e = error as { response?: { status?: number }; status?: number } | undefined;
+    const status = e?.response?.status ?? e?.status;
+    return typeof status === 'number' && status > 0 ? status : undefined;
 }
 
-/** 只用于幂等操作（S3 分片 PUT、commit PATCH、GET）：瞬时错误按 1s/2s/4s 退避最多重试 3 次。 */
-export async function retryTransient<T>(fn: () => Promise<T>, sleep: (ms: number) => Promise<void>, retries = 3): Promise<T> {
+/** 没有 HTTP 响应的网络层错误（连接断开、超时等）。本地文件错误（ENOENT 等）不算。 */
+export function isNetworkError(error: unknown): boolean {
+    if (httpStatusOf(error) !== undefined) return false;
+    const e = error as { code?: string; message?: string; status?: number } | undefined;
+    if (e?.code === 'RETRY_AFTER') return false;
+    if (e?.status === 0) return true;
+    if (e?.code) return NETWORK_CODES.test(e.code);
+    return /socket|network error|closed unexpectedly|timeout of \d+ms exceeded/i.test(e?.message ?? String(error));
+}
+
+/** 网络层错误、429、5xx 才值得重试；Retry-After 超过 60 秒（RETRY_AFTER）和 4xx 业务错误不重试。 */
+export function isTransientError(error: unknown): boolean {
+    if ((error as { code?: string } | undefined)?.code === 'RETRY_AFTER') return false;
+    const status = httpStatusOf(error);
+    if (status !== undefined) return status === 429 || status >= 500;
+    return isNetworkError(error);
+}
+
+/** 只用于幂等操作：可重试错误按 1s/2s/4s 退避最多重试 3 次。 */
+export async function retryTransient<T>(fn: () => Promise<T>, sleep: (ms: number) => Promise<void>, retries = 3,
+    retryable: (error: unknown) => boolean = isTransientError): Promise<T> {
     for (let attempt = 0; ; attempt++) {
         try { return await fn(); }
         catch (error) {
-            if (attempt >= retries || !isTransientError(error)) throw error;
+            if (attempt >= retries || !retryable(error)) throw error;
             await sleep(1000 * 2 ** attempt);
         }
     }
 }
 
-/** 预留 → 上传字节 → commit，不等 Apple 处理。返回素材库图片 id。 */
+/**
+ * 预留 → 上传字节 → commit，不等 Apple 处理。返回素材库图片 id。
+ * 预留成功后立即回调 onReserved；之后任一步失败会尝试删掉这张预留图，删掉了就在错误上标 discardedImageId。
+ */
 export async function reserveAndUploadImage(client: AppStoreConnectClient, libraryId: string, file: string,
-    category = 'APP_SCREENSHOTS_AND_PREVIEWS'): Promise<string> {
+    category = 'APP_SCREENSHOTS_AND_PREVIEWS', onReserved?: (imageId: string) => void): Promise<string> {
     const sleep = (ms: number) => client.pause(ms);
     const reserved = await client.post<any>('/appAssetLibraryImages', reserveImageBody(libraryId, file, category));
     const imageId: string = reserved.data.id;
-    const bytes = readFileSync(file);
-    const ops: any[] = reserved.data.attributes?.uploadOperations ?? [];
-    if (!ops.length) throw new Error(`图片 ${imageId} 未返回 uploadOperations`);
-    for (const op of ops) {
-        const offset = op.offset ?? 0;
-        const length = op.length ?? bytes.length;
-        await retryTransient(() => axios.request({ method: op.method ?? 'PUT', url: op.url, proxy: false, timeout: S3_TIMEOUT_MS,
-            headers: Object.fromEntries((op.requestHeaders ?? []).map((h: any) => [h.name, h.value])),
-            data: bytes.subarray(offset, offset + length) }), sleep);
+    onReserved?.(imageId);
+    try {
+        const bytes = readFileSync(file);
+        const ops: any[] = reserved.data.attributes?.uploadOperations ?? [];
+        if (!ops.length) throw new Error(`图片 ${imageId} 未返回 uploadOperations`);
+        for (const op of ops) {
+            const offset = op.offset ?? 0;
+            const length = op.length ?? bytes.length;
+            await retryTransient(() => axios.request({ method: op.method ?? 'PUT', url: op.url, proxy: false, timeout: S3_TIMEOUT_MS,
+                headers: Object.fromEntries((op.requestHeaders ?? []).map((h: any) => [h.name, h.value])),
+                data: bytes.subarray(offset, offset + length) }), sleep);
+        }
+        await commitImage(client, imageId, sleep);
+        return imageId;
+    } catch (error) {
+        try {
+            await client.delete(`/appAssetLibraryImages/${encodeURIComponent(imageId)}`);
+            if (error && typeof error === 'object') (error as { discardedImageId?: string }).discardedImageId = imageId;
+        } catch { /* 删不掉：留给上层按 imageIds 汇报或回滚 */ }
+        throw error;
     }
-    await retryTransient(() => client.patch(`/appAssetLibraryImages/${encodeURIComponent(imageId)}`, commitImageBody(imageId)), sleep);
-    return imageId;
+}
+
+/** commit 可重试；若重试时 Apple 回 409（上一次其实已生效），GET 一次确认已离开 AWAITING_UPLOAD 就算成功。 */
+async function commitImage(client: AppStoreConnectClient, imageId: string, sleep: (ms: number) => Promise<void>) {
+    let sent = false;
+    try {
+        await retryTransient(() => { sent = true; return client.patch(`/appAssetLibraryImages/${encodeURIComponent(imageId)}`, commitImageBody(imageId)); }, sleep);
+    } catch (error) {
+        if (!sent || httpStatusOf(error) !== 409) throw error;
+        const current = await client.get<any>(`/appAssetLibraryImages/${encodeURIComponent(imageId)}`);
+        const state = current.data?.attributes?.state;
+        if (!state || state === 'AWAITING_UPLOAD') throw error;
+    }
 }
 
 /** 轮询到 Apple 给出 specId 且离开 UPLOAD_COMPLETE/AWAITING_UPLOAD。间隔 2s 起、每次 ×1.5、封顶 10s。 */
@@ -160,7 +202,8 @@ export async function waitForImage(client: AppStoreConnectClient, imageId: strin
     let waited = 0;
     let delay = 2000;
     for (;;) {
-        const current = await retryTransient(() => client.get<any>(`/appAssetLibraryImages/${encodeURIComponent(imageId)}`), sleep);
+        // GET 的 429/5xx 已由 client 的 sendWithPolicy 重试；这里只补网络层错误，避免两层重试相乘
+        const current = await retryTransient(() => client.get<any>(`/appAssetLibraryImages/${encodeURIComponent(imageId)}`), sleep, 3, isNetworkError);
         const attrs = current.data?.attributes ?? {};
         const state = attrs.state;
         if (state === 'FAILED' || state === 'REJECTED') throw new ImageProcessingFailed(imageId, JSON.stringify(attrs.stateDetails ?? state));
@@ -181,48 +224,74 @@ export async function uploadImage(client: AppStoreConnectClient, libraryId: stri
     return waitForImage(client, imageId, opts);
 }
 
-/** 按并发上限跑 fn，结果按输入顺序返回。 */
+/**
+ * 按并发上限跑 fn，结果按输入顺序返回。任一项失败后不再领取新项，等在途的跑完再抛第一个错误，
+ * 所以抛错时调用方通过回调记录的"已完成"列表是完整的。
+ */
 export async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
     const results = new Array<R>(items.length);
     let next = 0;
+    let failed = false;
+    let firstError: unknown;
     const worker = async () => {
-        while (next < items.length) {
+        while (!failed && next < items.length) {
             const index = next++;
-            results[index] = await fn(items[index]!, index);
+            try { results[index] = await fn(items[index]!, index); }
+            catch (error) {
+                if (!failed) { failed = true; firstError = error; }
+                return;
+            }
         }
     };
     await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+    if (failed) throw firstError;
     return results;
+}
+
+/** 名额直接移交给排队者（不先释放再抢），并发数不会超过 limit。 */
+export function semaphore(limit: number) {
+    let active = 0;
+    const queue: (() => void)[] = [];
+    return async <T>(fn: () => Promise<T>): Promise<T> => {
+        if (active >= limit) await new Promise<void>((resolve) => queue.push(resolve));
+        else active++;
+        try { return await fn(); }
+        finally {
+            const nextWaiter = queue.shift();
+            if (nextWaiter) nextWaiter();
+            else active--;
+        }
+    };
 }
 
 /**
  * 一批图：上传受 concurrency 限制并发进行，每张传完立即开始等处理（等待不占上传名额）。
- * known 里已有的文件不再上传，直接等处理（续传）；已处理失败的续传图会重新上传一次。
- * 单张上传遇瞬时错误整张重来一次。全部成功按输入顺序返回；否则抛 BatchUploadError，已处理完的图不会被丢弃。
+ * known 里的文件不再上传，直接等处理（续传）；续传图已处理失败或已被删（404）时重新上传一次。
+ * 单张上传遇可重试错误整张重来一次。全部成功按输入顺序返回；否则抛 BatchUploadError，
+ * 其中 imageIds 是本次新建且仍留在素材库的全部图片 id（含未处理完的）。
  */
 export async function uploadImages(client: AppStoreConnectClient, libraryId: string, files: string[], opts: {
     concurrency?: number; timeoutMs?: number; category?: string;
     known?: Record<string, string>; onUploaded?: (file: string, imageId: string) => void;
 } = {}): Promise<UploadedImage[]> {
-    const limit = Math.max(1, opts.concurrency ?? DEFAULT_UPLOAD_CONCURRENCY);
-    let active = 0;
-    const queue: (() => void)[] = [];
-    const slot = async <T>(fn: () => Promise<T>): Promise<T> => {
-        if (active >= limit) await new Promise<void>((resolve) => queue.push(resolve));
-        active++;
-        try { return await fn(); }
-        finally { active--; queue.shift()?.(); }
+    const slot = semaphore(Math.max(1, opts.concurrency ?? DEFAULT_UPLOAD_CONCURRENCY));
+    const created = new Set<string>();
+    const reserveOnce = async (file: string) => {
+        try { return await reserveAndUploadImage(client, libraryId, file, opts.category, (id) => created.add(id)); }
+        catch (error) {
+            const discarded = (error as { discardedImageId?: string })?.discardedImageId;
+            if (discarded) created.delete(discarded);
+            throw error;
+        }
     };
-    const created: string[] = [];
     const upload = async (file: string) => {
         const id = await slot(async () => {
-            try { return await reserveAndUploadImage(client, libraryId, file, opts.category); }
+            try { return await reserveOnce(file); }
             catch (error) {
                 if (!isTransientError(error)) throw error;
-                return reserveAndUploadImage(client, libraryId, file, opts.category);
+                return reserveOnce(file);
             }
         });
-        created.push(id);
         opts.onUploaded?.(file, id);
         return id;
     };
@@ -233,7 +302,7 @@ export async function uploadImages(client: AppStoreConnectClient, libraryId: str
                 try { return { file, image: await waitForImage(client, imageId, opts) }; }
                 catch (error) {
                     // 续传的图已处理失败或已被删掉（404）：重新上传；其他错误（含仍在处理）照常上报
-                    if (!(error instanceof ImageProcessingFailed) && (error as { status?: number })?.status !== 404) throw error;
+                    if (!(error instanceof ImageProcessingFailed) && httpStatusOf(error) !== 404) throw error;
                     imageId = undefined;
                 }
             }
@@ -246,7 +315,7 @@ export async function uploadImages(client: AppStoreConnectClient, libraryId: str
     const failures = outcomes.filter((o): o is BatchFailure & { file: string } => 'error' in o);
     if (failures.length) {
         const ok = outcomes.filter((o): o is { file: string; image: UploadedImage } => 'image' in o);
-        throw new BatchUploadError(ok, failures, created);
+        throw new BatchUploadError(ok, failures, [...created]);
     }
     return outcomes.map((o) => (o as { image: UploadedImage }).image);
 }
