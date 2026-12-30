@@ -15,6 +15,6 @@
 - 本仓公开：提交、PR 和文档里不写内部信息。
 
 ## 验证与上线
-- `npm run typecheck`、`npm run lint`（2026-12-29 编写时未跑）；`npm run build:cli` 生成 `dist/ascli`。
+- `npm run typecheck`、`npm run lint`（2026-12-30 实测：typecheck 通过，lint 现有 1 个 error）；`npm run build:cli` 生成 `dist/ascli`。
 - 没有 CI，合并不自动部署。直接运行源码的安装方式拉取并重启后生效；用编译产物的还要重新构建。
 - 调用真实接口的命令可能改线上数据，不当验证用。
