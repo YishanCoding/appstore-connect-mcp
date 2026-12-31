@@ -1,3 +1,5 @@
+<img src=".github/icon.png" alt="项目图标" width="96">
+
 # App Store Connect MCP
 
 A Model Context Protocol (MCP) server for interacting with Apple's App Store Connect API. This tool enables automated management of iOS apps, builds, TestFlight beta testing, and user access control through a standardized interface.
