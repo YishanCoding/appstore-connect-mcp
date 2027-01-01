@@ -36,7 +36,7 @@ export interface AppleWorld {
     /** appId → event ids. */
     apps?: Record<string, { events?: string[] }>;
     versions?: Record<string, { app: string; phasedRelease?: string }>;
-    reviewSubmissions?: Record<string, { app: string; state: string; platform?: string; items?: { id: string; versionId?: string; eventId?: string }[] }>;
+    reviewSubmissions?: Record<string, { app: string; state: string; platform?: string; items?: { id: string; versionId?: string; eventId?: string; cppVersionId?: string }[] }>;
     versionLocalizations?: Record<string, { version: string }>;
     screenshotSets?: Record<string, { versionLocalization?: string; cppLocalization?: string; screenshots?: string[] }>;
     cppLocalizations?: Record<string, { cppVersion: string }>;
@@ -185,6 +185,8 @@ function answer(call: HttpCall, world: AppleWorld): HttpResult {
     const [first] = params;
     const id = first ?? '';
     switch (template) {
+        case '/apps/{id}':
+            return world.apps?.[id] ? resource('apps', id, {}, call) : notFound();
         case '/appStoreVersions/{id}': {
             const v = world.versions?.[id];
             if (!v) return notFound();
@@ -214,6 +216,7 @@ function answer(call: HttpCall, world: AppleWorld): HttpResult {
             return { status: 200, headers: {}, data: { data: (row.items ?? []).map((item) => ({
                 id: item.id, type: 'reviewSubmissionItems', relationships: {
                     ...(item.versionId ? { appStoreVersion: { data: { type: 'appStoreVersions', id: item.versionId } } } : {}),
+                    ...(item.cppVersionId ? { appCustomProductPageVersion: { data: { type: 'appCustomProductPageVersions', id: item.cppVersionId } } } : {}),
                     ...(item.eventId ? { appEvent: { data: { type: 'appEvents', id: item.eventId } } } : {}),
                 },
             })) } };
@@ -309,6 +312,18 @@ export function appleTransport(world: AppleWorld, calls: HttpCall[] = []) {
             if (call.method === 'GET') return answer(call, world);
             if (call.method === 'DELETE') return { status: 204, headers: {}, data: undefined };
             if (call.method === 'POST') {
+                const rels = (call.data as { data: { relationships?: Record<string, { data: { id: string } }> } }).data.relationships;
+                if (call.url === '/reviewSubmissions') {
+                    world.reviewSubmissions ??= {};
+                    world.reviewSubmissions['created-1'] = { app: rels!.app!.data.id, state: 'READY_FOR_REVIEW', items: [] };
+                    return { status: 201, headers: {}, data: { data: { type: 'reviewSubmissions', id: 'created-1' } } };
+                }
+                if (call.url === '/reviewSubmissionItems') {
+                    const draft = world.reviewSubmissions?.[rels!.reviewSubmission!.data.id];
+                    if (!draft) return notFound();
+                    (draft.items ??= []).push({ id: 'created-item', eventId: rels?.appEvent?.data.id,
+                        versionId: rels?.appStoreVersion?.data.id, cppVersionId: rels?.appCustomProductPageVersion?.data.id });
+                }
                 return {
                     status: 201,
                     headers: {},
@@ -325,6 +340,9 @@ export function appleTransport(world: AppleWorld, calls: HttpCall[] = []) {
                         },
                     },
                 };
+            }
+            if (call.method === 'PATCH' && call.url.startsWith('/reviewSubmissions/')) {
+                return { status: 200, headers: {}, data: { data: { type: 'reviewSubmissions', id: call.url.split('/').at(-1) } } };
             }
             return { status: 200, headers: {}, data: { data: { id: 'patched-1' } } };
         },

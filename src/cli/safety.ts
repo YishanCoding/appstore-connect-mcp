@@ -108,6 +108,10 @@ export function bindingReads(toolName: string, args: Record<string, unknown>, ct
     if (USER_ID_TOOLS.has(toolName)) {
         return [{ method: 'GET', path: `/users/${id(args.userId)}`, note: '仅当 --confirm 不等于 userId 时发送' }];
     }
+    if (toolName === 'appstore_submit_cpp') return [
+        { method: 'GET', path: `/appCustomProductPageVersions/${id(args.cppVersionId)}`, params: { include: 'appCustomProductPage' } },
+        { method: 'GET', path: '/appCustomProductPages/{cppId}', params: { include: 'app' } },
+    ];
     const versionKey = VERSION_TOOLS[toolName];
     if (versionKey) return [{ method: 'GET', path: `/appStoreVersions/${id(args[versionKey])}`, params: { include: 'app' } }];
     if (PHASED_TOOLS.has(toolName)) {
@@ -367,10 +371,14 @@ export async function bindConfirm(
         const placement = await reader.get(`/appAssetLibraryPlacements/${id(args.placementId)}`, { include: 'appStoreVersionLocalization,appCustomProductPageLocalization,image' });
         const versionLoc = relId(placement, 'appStoreVersionLocalization');
         const cppLoc = relId(placement, 'appCustomProductPageLocalization');
+        const imageId = relId(placement, 'image');
+        if (args.onlyApp && imageId && (versionLoc || cppLoc)) {
+            const image = await bindConfirm('appstore_delete_asset_library_image', { imageId }, confirm, reader);
+            if (!image.ok) return image;
+        }
         if (versionLoc) return matchApp(await versionLocalizationApp(versionLoc), 'placement → 版本本地化 → app');
         if (cppLoc) return matchApp(await cppLocalizationApp(cppLoc), 'placement → CPP 本地化 → app');
         // Deleting a CPP leaves its placements INACTIVE with no localization; bind via the image instead.
-        const imageId = relId(placement, 'image');
         const state = (placement as { data?: { attributes?: { state?: string } } }).data?.attributes?.state;
         if (imageId && state === 'INACTIVE') {
             const library = await reader.get(`/apps/${id(confirm)}/assetLibrary`);
@@ -401,6 +409,14 @@ export async function bindConfirm(
         if (versionLoc) return matchApp(await versionLocalizationApp(versionLoc), '截图集 → 版本本地化 → 版本 → app');
         if (cppLoc) return matchApp(await cppLocalizationApp(cppLoc), '截图集 → CPP 本地化 → CPP 版本 → CPP → app');
         return deny('截图集既不属于版本本地化也不属于 CPP 本地化（例如产品页优化实验的截图集），无法确认所属 app，已拒绝写入');
+    }
+
+    if (toolName === 'appstore_submit_cpp') {
+        if (args.appId !== confirm) return deny('--app-id 必须等于 --confirm');
+        const version = await reader.get(`/appCustomProductPageVersions/${id(args.cppVersionId)}`, { include: 'appCustomProductPage' });
+        const pageId = relId(version, 'appCustomProductPage');
+        if (!pageId) return deny('CPP 版本缺少 appCustomProductPage 关系');
+        return matchApp(relId(await reader.get(`/appCustomProductPages/${id(pageId)}`, { include: 'app' }), 'app'), 'CPP version → CPP → app');
     }
 
     if (toolName === 'appstore_delete_cpp') {

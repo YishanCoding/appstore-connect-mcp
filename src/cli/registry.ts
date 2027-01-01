@@ -2,9 +2,37 @@ import { toJSONSchema, z } from 'zod';
 import { loadToolCatalog, type CollectedTool } from '../mcp/tools/index.js';
 import { TOOL_META, mechanicalAlias, type ToolMeta } from './meta.js';
 import { KEYWORD_GUARD_TOOLS } from './keyword-guard.js';
+import { ONLY_APP_TOOLS } from './only-app.js';
+
+type CliTool = Pick<CollectedTool, 'name' | 'description' | 'inputSchema'>;
+const cppVersionId = z.string().regex(/^[a-zA-Z0-9_-]+$/).describe('Custom product page version ID');
+const cliOnly: CliTool[] = [
+    {
+        name: 'appstore_set_cpp_deep_link',
+        description: 'Set the deep link on a CPP version and verify it by reading it back.',
+        inputSchema: z.object({ cppVersionId, deepLink: z.string().url().regex(/^\S+$/) }),
+    },
+    {
+        name: 'appstore_submit_cpp',
+        description: 'Submit a CPP version as the only review submission item.',
+        inputSchema: z.object({ cppVersionId, appId: z.string().min(1) }),
+    },
+];
+
+// Extend the CLI copy only. Preserve the MCP schema refinements (e.g. exactly one localization).
+function cliSchema(tool: CliTool): unknown {
+    if (!ONLY_APP_TOOLS.has(tool.name)) return tool.inputSchema;
+    const schema = asParser(tool.inputSchema);
+    if (!(schema instanceof z.ZodObject)) throw new Error(`Expected object schema for ${tool.name}`);
+    const submit = tool.name === 'appstore_submit_event' || tool.name === 'appstore_submit_cpp';
+    return schema.safeExtend({
+        onlyApp: z.string().regex(/^[a-zA-Z0-9_-]+$/).optional().describe('Verify every target belongs to this app before writing'),
+        ...(submit ? { expected: z.string().min(1).optional().describe('Exact content manifest (inline JSON or @file)') } : {}),
+    });
+}
 
 export interface CatalogEntry {
-    tool: CollectedTool;
+    tool: CliTool;
     meta: ToolMeta;
     command: string | null;
     aliases: string[];
@@ -13,7 +41,7 @@ export interface CatalogEntry {
 export interface ToolJsonItem {
     command: string | null;
     aliases: string[];
-    mcp_tool: string;
+    mcp_tool: string | null;
     kind: 'read' | 'write';
     risk: 'normal' | 'high';
     params: unknown;
@@ -27,12 +55,12 @@ let entriesCache: CatalogEntry[] | null = null;
 
 export function catalogEntries(): CatalogEntry[] {
     if (entriesCache) return entriesCache;
-    const tools = loadToolCatalog();
+    const tools = [...loadToolCatalog(), ...cliOnly];
     entriesCache = tools.map((tool) => {
         const meta = TOOL_META[tool.name];
         if (!meta) throw new Error(`MCP 工具 ${tool.name} 没有 CLI 映射`);
         const aliases = [...new Set([mechanicalAlias(tool.name), ...(meta.aliases ?? [])])];
-        return { tool, meta, command: meta.command, aliases };
+        return { tool: { ...tool, inputSchema: cliSchema(tool) }, meta, command: meta.command, aliases };
     });
     const missing = Object.keys(TOOL_META).filter((name) => !tools.some((tool) => tool.name === name));
     if (missing.length) throw new Error(`CLI 映射没有对应的 MCP 工具: ${missing.join(', ')}`);
@@ -45,7 +73,7 @@ export function toolsJson(): ToolJsonItem[] {
             const item: ToolJsonItem = {
                 command: entry.command,
                 aliases: entry.aliases,
-                mcp_tool: entry.tool.name,
+                mcp_tool: cliOnly.some((tool) => tool.name === entry.tool.name) ? null : entry.tool.name,
                 kind: entry.meta.kind,
                 risk: entry.meta.risk,
                 params: schemaToJson(entry.tool.inputSchema),
@@ -58,7 +86,7 @@ export function toolsJson(): ToolJsonItem[] {
             }
             return item;
         })
-        .sort((a, b) => a.mcp_tool.localeCompare(b.mcp_tool));
+        .sort((a, b) => (a.mcp_tool ?? a.command!).localeCompare(b.mcp_tool ?? b.command!));
 }
 
 export function resolveCommand(positionals: string[]): CatalogEntry | undefined {

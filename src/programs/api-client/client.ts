@@ -138,7 +138,7 @@ export class AppStoreConnectClient {
     public async getAllPages<T = any>(
         path: string,
         params: Record<string, any> = {},
-        options?: { limit?: number }
+        options?: { limit?: number; strict?: boolean }
     ): Promise<T[]> {
         const maxItems = options?.limit && options.limit > 0 ? options.limit : Number.POSITIVE_INFINITY;
         const items: T[] = [];
@@ -146,13 +146,14 @@ export class AppStoreConnectClient {
         let first = true;
         let pages = 0;
         let emptyWithNext = false;
+        let total: number | undefined;
 
         while (items.length < maxItems && pages < 1000) {
             pages += 1;
             const remaining = maxItems - items.length;
             const requested = Number(params.limit ?? 200);
             const pageSize = Math.min(200, remaining, Number.isFinite(requested) && requested > 0 ? requested : 200);
-            let response: { data?: T[]; links?: { next?: string } };
+            let response: { data?: T[]; links?: { next?: string }; meta?: { paging?: { total?: number } } };
             if (first) {
                 response = await this.get(path, { ...params, limit: pageSize });
                 first = false;
@@ -162,12 +163,26 @@ export class AppStoreConnectClient {
                 break;
             }
 
+            if (options?.strict) {
+                if (!Array.isArray(response.data)) throw new Error(`${path} 缺少 data 列表，结果不完整`);
+                const count = response.meta?.paging?.total;
+                if (count !== undefined) {
+                    if (total !== undefined && count !== total) throw new Error(`${path} 分页期间总数变化，结果不完整`);
+                    total = count;
+                }
+            }
             const page = response.data ?? [];
             items.push(...page);
             nextUrl = response.links?.next;
             if (nextUrl && page.length === 0) emptyWithNext = true;
             if (!nextUrl || page.length === 0) break;
             assertApiHost(nextUrl);
+            if (options?.strict) {
+                const next = new URL(nextUrl, this.getBaseURL());
+                if (next.protocol !== 'https:' || next.pathname !== new URL(this.getBaseURL() + path).pathname) {
+                    throw new Error(`${path} 分页目标变化，结果不完整`);
+                }
+            }
         }
 
         if (nextUrl && items.length < maxItems) {
@@ -176,6 +191,9 @@ export class AppStoreConnectClient {
                 : '分页在 1000 页后仍有下一页，结果不完整');
         }
 
+        if (options?.strict && total !== undefined && total !== items.length) {
+            throw new Error(`${path} 返回 ${items.length}/${total} 项，结果不完整`);
+        }
         return Number.isFinite(maxItems) ? items.slice(0, maxItems) : items;
     }
 
