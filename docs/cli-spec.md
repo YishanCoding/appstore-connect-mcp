@@ -4,7 +4,7 @@
 
 版本：v2 · 2026-09-23（v2：对齐三 CLI 统一约定） · 作者：Claude（规划/验收）· 实现：Grok
 
-> 2026-10-23 更新：本文 §3、§5 中关于 `version submit`、`version cancel`、`event submit` 使用旧端点及撤审一律拒绝的描述是当时实现记录，现已由 [CLI usage 的审核提交流程](cli-usage.md#审核提交与撤审asc-api-451) 取代。三条命令使用 `reviewSubmissions` 和 `reviewSubmissionItems`。
+> 2026-10-23 更新：本文 §3、§5 中关于 `version submit`、`version cancel`、`event submit` 使用旧端点及撤审一律拒绝的描述是当时实现记录，现已由 [CLI usage 的审核提交流程](cli-usage.md#cpp-深链提审与撤审) 取代。三条命令使用 `reviewSubmissions` 和 `reviewSubmissionItems`。
 
 ## 0. 先读统一约定
 

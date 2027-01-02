@@ -106,6 +106,9 @@ describe('single-item submission', () => {
     });
 });
 
+const itemIncludes = JSON.parse(readFileSync(new URL('./test-support/apple-openapi-paths.json', import.meta.url), 'utf8'))
+    .paths['/reviewSubmissions/{id}/items'].include as string[];
+
 const eventItem = item({ appEvent: link('appEvents', 'E') });
 const versionItem = item({ appStoreVersion: link('appStoreVersions', 'V') });
 const readyEvent = { reviewSubmissions: { EXISTING: { ...draft, items: [{ id: 'I', eventId: 'E' }] } } };
@@ -140,10 +143,51 @@ describe('draft isolation and readback', () => {
         expect(JSON.parse(r.stdout)).toEqual([{ id: 'LIST', state: 'READY_FOR_REVIEW', platform: 'IOS', items: [
             { id: '1', appEventId: 'E' }, { id: '2', appStoreVersionId: 'V' }, { id: '3', appCustomProductPageVersionId: 'CV' },
         ] }]);
-        expect(r.calls.at(-1)?.params?.include).toContain('appCustomProductPageVersion');
+        expect(r.calls.at(-1)?.params?.include).toBe(itemIncludes.join(','));
     });
 
     for (const [label, command, target] of [['event', event, eventItem], ['cpp', cpp, cppItem]] as const) {
+        test(label + ' includes all item relationships and accepts missing linkage', async () => {
+            const row = item({ ...target.relationships, appStoreVersion: { data: null },
+                appStoreVersionExperiment: { links: {} }, subscriptionVersion: {} });
+            const r = await run([...command, ...yes], (c) => c.url.endsWith('/items') ? ok([row]) : undefined, readyEvent);
+            expect(r.code).toBe(0);
+            expect(r.writes.map((c) => c.method)).toEqual(['PATCH']);
+            expect(r.calls.filter((c) => c.url.endsWith('/items')).map((c) => c.params?.include))
+                .toEqual([itemIncludes.join(','), itemIncludes.join(',')]);
+        });
+
+        test(label + ' rejects wrong target type or any additional linkage', async () => {
+            const key = label === 'cpp' ? 'appCustomProductPageVersion' : 'appEvent';
+            for (const row of [item({ [key]: link('apps', command[2]!) }), item({ [key]: { links: {} } }),
+                item({ ...target.relationships, retentionMessageVersion: link('retentionMessageVersions', 'R') })]) {
+                const r = await run([...command, ...yes], (c) => c.url.endsWith('/items') ? ok([row]) : undefined, readyEvent);
+                expect(r.code).toBe(3);
+                expect(r.writes).toEqual([]);
+            }
+        });
+
+        test(label + ' foreign target without only-app exits 2', async () => {
+            for (const flags of [[], yes]) {
+                const r = await run([...command, ...flags], (c) => c.url === '/appEvents/E'
+                    ? ok({ type: 'appEvents', id: 'E' }) : undefined,
+                { cpps: { P: { app: 'OTHER' } }, apps: { APP: { events: [] } } });
+                expect(r.code).toBe(2);
+                expect(r.writes).toEqual([]);
+            }
+        });
+
+        test(label + ' missing target or API failure without only-app exits 3', async () => {
+            const path = label === 'cpp' ? '/appCustomProductPageVersions/CV' : '/appEvents/E';
+            for (const flags of [[], yes]) for (const status of [404, 500]) {
+                const r = await run([...command, ...flags], (c) => c.url === path ? apiFailure(status) : undefined,
+                    { apps: { APP: { events: [] } } });
+                expect(r.code).toBe(3);
+                expect(JSON.parse(r.stderr).error.status).toBe(status);
+                expect(r.writes).toEqual([]);
+            }
+        });
+
         test(label + ' only resumes exact target and checks twice, even without a manifest', async () => {
             const r = await run([...command, ...yes], (c) => c.url.endsWith('/items') ? ok([target]) : undefined, readyEvent);
             expect(r.code).toBe(0);
@@ -568,5 +612,45 @@ describe('conditional writes', () => {
         expect(r.writes).toEqual([]);
         expect(r.code).toBe(2);
         expect(r.stderr).toContain('OTHER');
+    });
+});
+
+describe('submission and replacement guards', () => {
+    test('foreign old image blocks replacement before any write', async () => {
+        const r = await run(['creative-asset', 'set', '--type', 'header', ...loc, '--file', file,
+            '--replace-existing', 'true', '--delete-old-image', 'true', ...flag, ...yes], (c) => {
+            if (c.url === '/appAssetLibraryRefData') return ok([{ attributes: {
+                placementProfileGroups: [{ placementProfileGroupId: 'DEFAULT_PROFILE' }],
+                placementTypes: [{ placementTypeId: 'PRODUCT_PAGE_HEADER_ASSET', acceptsAssetCategories: ['CREATIVE_ASSETS'],
+                    specMappings: [{ placementGroupId: 'DEFAULT_PROFILE', specs: ['S'] }] }],
+            } }]);
+            if (c.url.endsWith('/L/placements')) return ok([{ id: 'OLD', type: 'appAssetLibraryPlacements',
+                relationships: { image: link('appAssetLibraryImages', 'FOREIGN') } }]);
+            if (c.url === '/appAssetLibraryImages/FOREIGN/placements') return ok([{ id: 'OLD', type: 'appAssetLibraryPlacements' }]);
+            return owned(c);
+        });
+        expect(r.writes).toEqual([]);
+        expect(r.code).toBe(2);
+        expect(r.stderr).toContain('FOREIGN');
+    });
+
+    test('REMOVED sole item blocks submission', async () => {
+        const r = await run([...event, ...yes], (c) => c.url.endsWith('/items')
+            ? ok([{ ...eventItem, attributes: { state: 'REMOVED' } }]) : undefined, readyEvent);
+        expect(r.code).toBe(3);
+        expect(r.writes).toEqual([]);
+    });
+
+    test('duplicate screenshot display type exits 3 even when checksums match', async () => {
+        const r = await run([...cpp, '--expected', JSON.stringify(expected), ...yes], (c) => {
+            if (c.url.endsWith('/appScreenshotSets')) return ok(['FIRST', 'SET'].map((id) => ({
+                id, type: 'appScreenshotSets', attributes: { screenshotDisplayType: 'APP_IPHONE_65' },
+            })));
+            if (c.url === '/appScreenshotSets/FIRST/appScreenshots') return ok([]);
+            return undefined;
+        });
+        expect(r.code).toBe(3);
+        expect(r.stderr).toContain('截图组重复：APP_IPHONE_65');
+        expect(r.writes).toEqual([]);
     });
 });

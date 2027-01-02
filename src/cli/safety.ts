@@ -1,3 +1,5 @@
+import { verifyEventExists } from '../programs/review-submissions/single-item.js';
+
 export interface SafetyInput {
     kind: 'read' | 'write';
     risk: 'normal' | 'high';
@@ -435,6 +437,9 @@ export async function bindConfirm(
             return deny(`无法读完 app ${confirm} 的事件列表（${message}），已拒绝写入`);
         }
         const owned = events.some((item) => (item as { id?: unknown } | null)?.id === eventId);
+        if (!owned && toolName === 'appstore_submit_event' && !args.onlyApp) {
+            await verifyEventExists(reader, eventId);
+        }
         if (!owned) return deny(`事件 ${eventId} 不在 app ${confirm} 的事件列表里，已拒绝写入`);
         return { ok: true };
     }

@@ -3,19 +3,40 @@ import { checkExpected } from './expected.js';
 import { readOne, type Resource, type SingleKind } from './resources.js';
 
 const enc = encodeURIComponent;
-const include = 'appStoreVersion,appEvent,appCustomProductPageVersion';
+// GET /reviewSubmissions/{id}/items, OpenAPI 4.6.1
+export const itemInclude = [
+    'appStoreVersion', 'appCustomProductPageVersion', 'appStoreVersionExperiment', 'appStoreVersionExperimentV2',
+    'appEvent', 'appAssetLibraryImage', 'appAssetLibraryVideo', 'backgroundAssetVersion',
+    'gameCenterAchievementVersion', 'gameCenterActivityVersion', 'gameCenterChallengeVersion',
+    'gameCenterLeaderboardSetVersion', 'gameCenterLeaderboardVersion', 'inAppPurchaseVersion',
+    'subscriptionVersion', 'subscriptionGroupVersion', 'retentionMessageVersion',
+].join(',');
 const link = (type: string, id: string) => ({ data: { type, id } });
+
+export class TargetAppMismatch extends Error {}
+
+// Absence from the app's list alone cannot distinguish a foreign event from a missing one.
+export async function verifyEventExists(reader: { get(path: string): Promise<unknown> }, id: string) {
+    const response = await reader.get(`/appEvents/${enc(id)}`) as { data?: Resource };
+    if (response?.data?.type !== 'appEvents' || response.data.id !== id) throw new Error(`无法核实 appEvents/${id}`);
+}
 
 async function checkTarget(port: ReviewSubmissionPort, kind: SingleKind, id: string, app: string) {
     if (kind === 'appEvent') {
         const events = await port.getAllPages<Resource>(`/apps/${enc(app)}/appEvents`, { limit: 200 }, { strict: true });
         if (events.some((e) => e.type === 'appEvents' && e.id === id)) return;
+        if (events.some((e) => e?.type !== 'appEvents' || !e.id)) throw new Error('无法核实活动列表');
+        await verifyEventExists(port, id);
+        throw new TargetAppMismatch(`事件 ${id} 不属于 app ${app}`);
     } else {
         const version = await readOne(port, 'appCustomProductPageVersions', id, 'appCustomProductPage');
         const page = version.relationships?.appCustomProductPage?.data;
         if (page?.id && page.type === 'appCustomProductPages') {
             const owner = (await readOne(port, page.type, page.id, 'app')).relationships?.app?.data;
-            if (owner?.type === 'apps' && owner.id === app) return;
+            if (owner?.type === 'apps' && typeof owner.id === 'string' && owner.id) {
+                if (owner.id === app) return;
+                throw new TargetAppMismatch(`CPP 版本 ${id} 不属于 app ${app}`);
+            }
         }
     }
     throw new Error(`无法确认 ${kind} ${id} 属于 app ${app}`);
@@ -29,7 +50,7 @@ function onlyTarget(items: Resource[], kind: SingleKind, id: string) {
     if (item.attributes?.state !== undefined && item.attributes.state !== 'READY_FOR_REVIEW') return false;
     const target = rels[kind]?.data;
     return target?.type === kind + 's' && target.id === id
-        && Object.entries(rels).every(([key, rel]) => key === kind || rel?.data === null);
+        && Object.entries(rels).every(([key, rel]) => key === kind || rel?.data == null);
 }
 
 export class DraftError extends Error {
@@ -73,7 +94,7 @@ export async function submitSingle(port: ReviewSubmissionPort, kind: SingleKind,
     }
     const path = `/reviewSubmissions/${enc(draftId)}`;
     const itemsPath = `${path}/items`;
-    const itemParams = { include, limit: 200 };
+    const itemParams = { include: itemInclude, limit: 200 };
     async function inspect(empty: boolean) {
         if (port.preview && fresh) {
             port.planRead?.(path, { include: 'app' }, '新建后核对草稿状态和 App');

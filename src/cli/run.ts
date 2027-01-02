@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from 'fs';
 import { z } from 'zod';
 import { AppStoreConnectClient } from '../programs/api-client/client.js';
 import { AscHttpError, type HttpCall, type HttpTransport } from '../programs/api-client/policy.js';
-import { DraftError } from '../programs/review-submissions/single-item.js';
+import { DraftError, TargetAppMismatch } from '../programs/review-submissions/single-item.js';
 import { executeTool } from './execute.js';
 import { loadJson, parseArgs } from './parse.js';
 import { applyLimit, apiError, authError, CliUsage, formatData, projectFields, redact, usageError } from './output.js';
@@ -194,7 +194,7 @@ export async function runCli(argv: string[], options: RunOptions = {}): Promise<
         const projected = projectFields(applyLimit(data, parsed.limit), parsed.fields);
         return finish(0, formatData(projected, parsed.format), verbose.join(''));
     } catch (error) {
-        if (error instanceof CliUsage) return finish(2, '', usageError(error.message));
+        if (error instanceof CliUsage || error instanceof TargetAppMismatch) return finish(2, '', usageError(error.message));
         if (error instanceof PartialBatch) {
             return finish(3, formatData(error.payload, 'json'), apiError(0, 'PARTIAL', error.message));
         }

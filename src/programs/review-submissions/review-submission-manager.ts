@@ -1,5 +1,5 @@
 import type { SingleKind } from './resources.js';
-import { submitSingle } from './single-item.js';
+import { itemInclude, submitSingle } from './single-item.js';
 
 export interface ReviewSubmissionPort {
     preview?: boolean;
@@ -35,7 +35,7 @@ export class ReviewSubmissionManager {
             state: row.attributes?.state,
             platform: row.attributes?.platform,
             submittedDate: row.attributes?.submittedDate,
-            items: (await this.items(row.id, 'appStoreVersion,appEvent,appCustomProductPageVersion')).map((item) => ({
+            items: (await this.items(row.id, itemInclude)).map((item) => ({
                 id: item.id,
                 state: item.attributes?.state,
                 appStoreVersionId: item.relationships?.appStoreVersion?.data?.id,

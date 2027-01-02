@@ -6693,7 +6693,8 @@
 "gameCenterLeaderboardVersion",
 "inAppPurchaseVersion",
 "subscriptionVersion",
-"subscriptionGroupVersion"
+"subscriptionGroupVersion",
+"retentionMessageVersion"
 ]
 },
 "/reviewSubmissions/{id}/relationships/items":{
