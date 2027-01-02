@@ -110,7 +110,12 @@ export function parseArgs(argv: string[], cwd = process.cwd()): ParsedArgs {
             continue;
         }
 
-        parsed.flags[kebabToCamel(rawName)] = value;
+        const key = kebabToCamel(rawName);
+        if ((key === 'onlyApp' || key === 'expected') && key in parsed.flags) {
+            parsed.error = `--${rawName} 只能指定一次`;
+            return parsed;
+        }
+        parsed.flags[key] = value;
     }
 
     if (parsed.format !== 'json' && parsed.format !== 'ndjson' && parsed.format !== 'table') {

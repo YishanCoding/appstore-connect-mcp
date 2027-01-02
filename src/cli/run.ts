@@ -2,8 +2,9 @@ import { readFileSync, writeFileSync } from 'fs';
 import { z } from 'zod';
 import { AppStoreConnectClient } from '../programs/api-client/client.js';
 import { AscHttpError, type HttpCall, type HttpTransport } from '../programs/api-client/policy.js';
+import { DraftError, TargetAppMismatch } from '../programs/review-submissions/single-item.js';
 import { executeTool } from './execute.js';
-import { parseArgs } from './parse.js';
+import { loadJson, parseArgs } from './parse.js';
 import { applyLimit, apiError, authError, CliUsage, formatData, projectFields, redact, usageError } from './output.js';
 import { asParser, commandPositionals, helpText, objectShape, resolveCommand, toolsJson } from './registry.js';
 import { BIND_VERSION_ID_TOOLS, bindConfirm, bindingReads, decideSafety, effectiveRisk, extractAppId, type BindContext } from './safety.js';
@@ -115,6 +116,19 @@ export async function runCli(argv: string[], options: RunOptions = {}): Promise<
         }
         const input = checked.data as Record<string, any>;
         if (parsed.limit != null) input.limit = parsed.limit;
+        if (input.onlyApp && [input.appId, parsed.app, parsed.confirm].some((id) => id !== undefined && id !== input.onlyApp)) {
+            throw new CliUsage('--only-app 与 --app-id、--app 或 --confirm 不一致');
+        }
+        if (input.expected !== undefined) {
+            try {
+                input.expected = loadJson(input.expected, options.cwd ?? process.cwd());
+            } catch (error) {
+                throw new CliUsage(`--expected: ${error instanceof Error ? error.message : String(error)}`);
+            }
+            if (!input.expected || typeof input.expected !== 'object' || Array.isArray(input.expected)) {
+                throw new CliUsage('--expected 必须是 JSON 对象');
+            }
+        }
         assertWriteInputs(entry.tool.name, input);
         const keywordIds = keywordTargets(entry.tool.name, input);
         if (keywordIds.length && !allowKeywords) {
@@ -180,13 +194,17 @@ export async function runCli(argv: string[], options: RunOptions = {}): Promise<
         const projected = projectFields(applyLimit(data, parsed.limit), parsed.fields);
         return finish(0, formatData(projected, parsed.format), verbose.join(''));
     } catch (error) {
-        if (error instanceof CliUsage) return finish(2, '', usageError(error.message));
+        if (error instanceof CliUsage || error instanceof TargetAppMismatch) return finish(2, '', usageError(error.message));
         if (error instanceof PartialBatch) {
             return finish(3, formatData(error.payload, 'json'), apiError(0, 'PARTIAL', error.message));
         }
         if (error instanceof ExportFailed) {
             const failed = (error.payload as { failed?: unknown[] }).failed?.length ?? 0;
             return finish(3, formatData(error.payload, 'json'), apiError(0, 'EXPORT_FAILED', `${failed} 项导出失败`));
+        }
+        if (error instanceof DraftError && error.cause instanceof AscHttpError) {
+            if (error.cause.status === 401) return finish(4, '', authError(`${error.context}：凭据被 App Store Connect 拒绝（HTTP 401）`));
+            return finish(3, '', apiError(error.cause.status, error.cause.code, error.message));
         }
         if (error instanceof AuthMissing) return finish(4, '', authError(error.message));
         if (error instanceof AscHttpError && error.status === 401) {

@@ -11,6 +11,7 @@ import {
     uploadScreenshot,
 } from '../mcp/tools/versions/screenshots.js';
 import { CliUsage } from './output.js';
+import { verifyOnlyApp } from './only-app.js';
 import type { HttpMethod } from './meta.js';
 import { commitImageBody, getReference, libraryIdForApp, orderBody, placementBody, reserveImageBody, screenshotLimit, targetOf, uploadImage, validateGroup } from '../programs/assets/library.js';
 
@@ -94,10 +95,11 @@ function submissionManager(ctx: Ctx): ReviewSubmissionManager {
     return new ReviewSubmissionManager({
         preview: !ctx.execute,
         get: (path, params) => read(ctx, path, params),
-        getAllPages: async (path, params) => {
+        planRead: (path, params, note) => ctx.steps.push({ method: 'GET', path, params, body: null, note }),
+        getAllPages: async (path, params, options) => {
             ctx.steps.push({ method: 'GET', path, body: null, params });
             if (!ctx.client) throw new CliUsage('这条命令要先读取资源才能确定请求');
-            return ctx.client.getAllPages(path, params);
+            return ctx.client.getAllPages(path, params, options);
         },
         post: (path, body) => write(ctx, 'POST', path, body),
         patch: (path, body) => write(ctx, 'PATCH', path, body),
@@ -158,6 +160,15 @@ function pick(args: Record<string, any>, keys: readonly string[]): Record<string
 /** Reads the operation may perform while planning. Writes are only sent when execute is true. */
 export async function runWrite(client: AppStoreConnectClient | null, name: string, args: Record<string, any>, execute: boolean): Promise<unknown> {
     const ctx: Ctx = { execute, client, steps: [] };
+    if (args.onlyApp !== undefined) {
+        await verifyOnlyApp(name, args, args.onlyApp, {
+            get: (path, params) => read(ctx, path, params),
+            getAll: (path, params) => {
+                ctx.steps.push({ method: 'GET', path, body: null, params });
+                return client!.getAllPages(path, params, { strict: true });
+            },
+        });
+    }
     const result = await dispatch(ctx, name, args);
     if (!execute) return previewFrom(ctx.steps);
     return result;
@@ -257,6 +268,22 @@ async function dispatch(ctx: Ctx, name: string, args: Record<string, any>): Prom
             return deleteScreenshotSet(ctx, args.screenshotSetId);
         case 'appstore_create_cpp':
             return createCpp(ctx, args);
+        case 'appstore_set_cpp_deep_link': {
+            const path = `/appCustomProductPageVersions/${enc(args.cppVersionId)}`;
+            const body = patchBody('appCustomProductPageVersions', args.cppVersionId, { deepLink: args.deepLink });
+            await write(ctx, 'PATCH', path, body);
+            if (!ctx.execute) {
+                ctx.steps.push({ method: 'GET', path, body: null, note: '必须回读同一版本且 deepLink 完全相同' });
+                return;
+            }
+            const { data } = await read(ctx, path);
+            if (data?.type !== 'appCustomProductPageVersions' || data.id !== args.cppVersionId || data.attributes?.deepLink !== args.deepLink) {
+                throw new Error(`CPP 版本 ${args.cppVersionId} 已 PATCH，但 deepLink 回读不一致`);
+            }
+            return data;
+        }
+        case 'appstore_submit_cpp':
+            return submissionManager(ctx).submit('appCustomProductPageVersion', args.cppVersionId, args.appId, args.expected);
         case 'appstore_update_cpp_promo': {
             const body = patchBody('appCustomProductPageLocalizations', args.localeId, { promotionalText: args.promotionalText });
             const response = await write(ctx, 'PATCH', `/appCustomProductPageLocalizations/${enc(args.localeId)}`, body);
@@ -303,7 +330,7 @@ async function dispatch(ctx: Ctx, name: string, args: Record<string, any>): Prom
             return response?.data ?? response;
         }
         case 'appstore_submit_event':
-            return submissionManager(ctx).submit('appEvent', args.eventId, args.appId);
+            return submissionManager(ctx).submit('appEvent', args.eventId, args.appId, args.expected);
         case 'appstore_invite_user': {
             const body = createBody('userInvitations', {
                 email: args.email,
@@ -477,18 +504,31 @@ async function findAppContaining(client: AppStoreConnectClient, collection: 'app
     return matches[0]!;
 }
 
+async function verifyLibraryImage(ctx: Ctx, libraryId: string, imageId: string, appId: string, strict: boolean) {
+    const owned = await read(ctx, `/appAssetLibraries/${enc(libraryId)}/images`, { 'filter[id]': imageId, limit: 1 });
+    if (!owned.data?.some((item: { id: string; type?: string }) => item.id === imageId && (!strict || item.type === 'appAssetLibraryImages'))) {
+        throw new CliUsage(`图片 ${imageId} 不属于目标 app ${appId}`);
+    }
+}
+
 async function createAssetPlacement(ctx: Ctx, args: Record<string, any>) {
     const body = placementBody(args.imageId, args, args.placementType, args.placementGroup);
+    if (ctx.execute || args.onlyApp) {
+        const appId = args.onlyApp ?? await appForTarget(ctx.client!, args);
+        const library = await read(ctx, `/apps/${enc(appId)}/assetLibrary`);
+        if (!library.data?.id || (args.onlyApp && library.data.type !== 'appAssetLibraries')) throw new CliUsage(`无法读取 app ${appId} 的 assetLibrary`);
+        await verifyLibraryImage(ctx, library.data.id, args.imageId, appId, !!args.onlyApp);
+    } else {
+        creativeOwnershipSteps(ctx, targetOf(args));
+        ctx.steps.push({ method: 'GET', path: '/apps/{appId}/assetLibrary', body: null });
+        ctx.steps.push({ method: 'GET', path: '/appAssetLibraries/{assetLibraryId}/images', params: { 'filter[id]': args.imageId, limit: 1 }, body: null });
+    }
     if (!ctx.execute) {
-        ctx.steps.push({ method: 'GET', path: '/appAssetLibraryRefData', body: null });
         ctx.steps.push({ method: 'GET', path: `/appAssetLibraryImages/${enc(args.imageId)}`, body: null });
+        ctx.steps.push({ method: 'GET', path: '/appAssetLibraryRefData', body: null });
         ctx.steps.push({ method: 'POST', path: '/appAssetLibraryPlacements', body });
         return;
     }
-    const appId = await appForTarget(ctx.client!, args);
-    const libraryId = await libraryIdForApp(ctx.client!, appId);
-    const owned = await ctx.client!.get<any>(`/appAssetLibraries/${enc(libraryId)}/images`, { 'filter[id]': args.imageId, limit: 1 });
-    if (!owned.data?.some((item: any) => item.id === args.imageId)) throw new CliUsage(`图片 ${args.imageId} 不属于目标 app ${appId}`);
     const image = await ctx.client!.get<any>(`/appAssetLibraryImages/${enc(args.imageId)}`);
     const reference = await getReference(ctx.client!);
     const specId = image.data?.attributes?.specId;
@@ -506,17 +546,24 @@ async function orderAssetPlacements(ctx: Ctx, args: Record<string, any>) {
     const body = orderBody(args.placementIds, args, args.placementGroup);
     if (!ctx.execute) {
         ctx.steps.push({ method: 'GET', path: '/appAssetLibraryRefData', body: null });
-        ctx.steps.push({ method: 'POST', path: '/appAssetLibraryPlacementOrderingRequests', body });
-        return;
-    }
-    const reference = await getReference(ctx.client!);
-    if (!(reference.placementProfileGroups ?? []).some((g: any) => g.placementProfileGroupId === args.placementGroup)) {
-        throw new CliUsage(`无效 placementGroup: ${args.placementGroup}；合法值: ${(reference.placementProfileGroups ?? []).map((g: any) => g.placementProfileGroupId).join(', ')}`);
+    } else {
+        const reference = await getReference(ctx.client!);
+        if (!(reference.placementProfileGroups ?? []).some((g: any) => g.placementProfileGroupId === args.placementGroup)) {
+            throw new CliUsage(`无效 placementGroup: ${args.placementGroup}；合法值: ${(reference.placementProfileGroups ?? []).map((g: any) => g.placementProfileGroupId).join(', ')}`);
+        }
     }
     const target = targetOf(args);
     for (const placementId of args.placementIds) {
-        const item = await ctx.client!.get<any>(`/appAssetLibraryPlacements/${enc(placementId)}`, { include: target.key });
-        if (item.data?.relationships?.[target.key]?.data?.id !== target.id || item.data?.attributes?.placementGroup !== args.placementGroup) {
+        const path = `/appAssetLibraryPlacements/${enc(placementId)}`;
+        const params = { include: target.key };
+        if (!ctx.execute && !args.onlyApp) {
+            ctx.steps.push({ method: 'GET', path, body: null, params });
+            continue;
+        }
+        const item = await read(ctx, path, params);
+        const loc = item.data?.relationships?.[target.key]?.data;
+        if (loc?.id !== target.id || item.data?.attributes?.placementGroup !== args.placementGroup
+            || (args.onlyApp && (item.data.id !== placementId || loc.type !== target.type || item.data.type !== 'appAssetLibraryPlacements'))) {
             throw new CliUsage(`placement ${placementId} 不属于目标本地化和 group`);
         }
     }
@@ -607,11 +654,13 @@ async function setCreativeAsset(ctx: Ctx, args: Record<string, any>) {
     if (args.deleteOldImage && !args.replaceExisting) throw new CliUsage('--delete-old-image 需要同时指定 --replace-existing');
     const body = placementBody('{reservedId}', args, placementType, CREATIVE_GROUP);
     if (!ctx.execute) {
-        creativeOwnershipSteps(ctx, target);
+        if (!args.onlyApp) creativeOwnershipSteps(ctx, target);
         ctx.steps.push({ method: 'GET', path: '/apps/{appId}/assetLibrary', body: null });
         ctx.steps.push({ method: 'GET', path: '/appAssetLibraryRefData', body: null });
         ctx.steps.push({ method: 'GET', path, params: { 'filter[placementType]': placementType, 'filter[placementGroup]': CREATIVE_GROUP, include: 'image' }, body: null,
             note: args.replaceExisting ? '确认旧 placement，准备替换' : '若已有 placement，立即报错且不上传' });
+        if (args.deleteOldImage && args.onlyApp) ctx.steps.push({ method: 'GET', path: '/appAssetLibraries/{assetLibraryId}/images',
+            params: { 'filter[id]': '{oldImageId}', limit: 1 }, body: null, note: '核对旧图归属' });
         if (args.deleteOldImage) ctx.steps.push({ method: 'GET', path: '/appAssetLibraryImages/{oldImageId}/placements', body: null,
             note: '预检旧图只用于当前 placement；有其他引用则在上传前拒绝' });
         ctx.steps.push({ method: 'POST', path: '/appAssetLibraryImages', body: reserveImageBody('{assetLibraryId}', args.file, 'CREATIVE_ASSETS') });
@@ -627,7 +676,7 @@ async function setCreativeAsset(ctx: Ctx, args: Record<string, any>) {
         }
         return;
     }
-    const appId = await appForTarget(ctx.client!, args);
+    const appId = args.onlyApp ?? await appForTarget(ctx.client!, args);
     const libraryId = await libraryIdForApp(ctx.client!, appId);
     const reference = await getReference(ctx.client!);
     try { validateGroup(reference, placementType, CREATIVE_GROUP); }
@@ -638,7 +687,10 @@ async function setCreativeAsset(ctx: Ctx, args: Record<string, any>) {
     if (previous && !args.replaceExisting) throw new CliUsage(`该位置已有 placement ${previous.id}；使用 --replace-existing true 替换`);
     const oldImageId = previous?.relationships?.image?.data?.id;
     if (args.deleteOldImage && previous && !oldImageId) throw new CliUsage(`placement ${previous.id} 没有 image 关系，不能删除旧图`);
-    if (args.deleteOldImage && oldImageId) await ensureImageOnlyOnPlacement(ctx.client!, oldImageId, previous.id);
+    if (args.deleteOldImage && oldImageId) {
+        if (args.onlyApp) await verifyLibraryImage(ctx, libraryId, oldImageId, appId, true);
+        await ensureImageOnlyOnPlacement(ctx.client!, oldImageId, previous.id);
+    }
     const image = await uploadImage(ctx.client!, libraryId, args.file, 'CREATIVE_ASSETS');
     try { validateGroup(reference, placementType, CREATIVE_GROUP, image.specId); }
     catch (error) { return rollbackCreativeImage(ctx.client!, image.id, error); }
@@ -699,27 +751,24 @@ async function uploadLibraryScreenshots(ctx: Ctx, args: Record<string, any>) {
     const t = targetOf(target);
     const path = `/${t.type}/${enc(t.id)}/placements`;
     if (!ctx.execute) {
-        ctx.steps.push({ method: 'GET', path: `/${t.type}/${enc(t.id)}`, body: null, params: { include: t.key === 'appStoreVersionLocalization' ? 'appStoreVersion' : 'appCustomProductPageVersion' } });
-        if (t.key === 'appStoreVersionLocalization') ctx.steps.push({ method: 'GET', path: '/appStoreVersions/{appStoreVersionId}', body: null, params: { include: 'app' } });
-        else {
-            ctx.steps.push({ method: 'GET', path: '/appCustomProductPageVersions/{appCustomProductPageVersionId}', body: null, params: { include: 'appCustomProductPage' } });
-            ctx.steps.push({ method: 'GET', path: '/appCustomProductPages/{appCustomProductPageId}', body: null, params: { include: 'app' } });
-        }
+        if (!args.onlyApp) creativeOwnershipSteps(ctx, t);
         ctx.steps.push({ method: 'GET', path: '/apps/{appId}/assetLibrary', body: null });
         ctx.steps.push({ method: 'GET', path: '/appAssetLibraryRefData', body: null });
         ctx.steps.push({ method: 'GET', path, body: null, params: { 'filter[placementType]': 'APP_SCREENSHOT', 'filter[placementGroup]': args.placementGroup, sort: 'placementGroupPosition' } });
-        if (args.replaceExisting) ctx.steps.push({ method: 'DELETE', path: '/appAssetLibraryPlacements/{existingId}', body: null, note: '每个现有 placement' });
         for (const file of args.imagePaths) {
             ctx.steps.push({ method: 'POST', path: '/appAssetLibraryImages', body: reserveImageBody('{assetLibraryId}', file) });
             ctx.steps.push(plannedUploadStep());
             ctx.steps.push({ method: 'PATCH', path: '/appAssetLibraryImages/{reservedId}', body: commitImageBody('{reservedId}') });
             ctx.steps.push({ method: 'GET', path: '/appAssetLibraryImages/{reservedId}', body: null, note: '轮询直到处理完成' });
+        }
+        if (args.replaceExisting) ctx.steps.push({ method: 'DELETE', path: '/appAssetLibraryPlacements/{existingId}', body: null, note: '每个现有 placement' });
+        for (let i = 0; i < args.imagePaths.length; i++) {
             ctx.steps.push({ method: 'POST', path: '/appAssetLibraryPlacements', body: placementBody('{reservedId}', target, 'APP_SCREENSHOT', args.placementGroup) });
         }
         ctx.steps.push({ method: 'POST', path: '/appAssetLibraryPlacementOrderingRequests', body: orderBody(['{existingOrCreatedPlacementIds}'], target, args.placementGroup) });
         return;
     }
-    const appId = await appForTarget(ctx.client!, target);
+    const appId = args.onlyApp ?? await appForTarget(ctx.client!, target);
     if (args.appId && args.appId !== appId) throw new CliUsage(`--app-id ${args.appId} 与本地化所属 app ${appId} 不一致`);
     const libraryId = await libraryIdForApp(ctx.client!, appId);
     const reference = await getReference(ctx.client!);
@@ -838,17 +887,30 @@ async function createCpp(ctx: Ctx, args: Record<string, any>) {
             const target = { appCustomProductPageLocalizationId: '{localeId}' };
             ctx.steps.push({ method: 'GET', path: '/appAssetLibraryRefData', body: null, note: '建 CPP 前校验 group 与截图数量上限' });
             ctx.steps.push({ method: 'GET', path: `/apps/${enc(args.appId)}/assetLibrary`, body: null });
+            if (!args.locale) ctx.steps.push({ method: 'GET', path: `/apps/${enc(args.appId)}`, body: null, note: '读取 primaryLocale' });
             ctx.steps.push({ method: 'POST', path: '/appCustomProductPages', body });
             for (const file of files) {
                 ctx.steps.push({ method: 'POST', path: '/appAssetLibraryImages', body: reserveImageBody('{assetLibraryId}', file) });
                 ctx.steps.push(plannedUploadStep());
                 ctx.steps.push({ method: 'PATCH', path: '/appAssetLibraryImages/{reservedId}', body: commitImageBody('{reservedId}') });
                 ctx.steps.push({ method: 'GET', path: '/appAssetLibraryImages/{reservedId}', body: null, note: '轮询直到处理完成并校验 specId' });
+            }
+            for (let i = 0; i < files.length; i++) {
                 ctx.steps.push({ method: 'POST', path: '/appAssetLibraryPlacements', body: placementBody('{reservedId}', target, 'APP_SCREENSHOT', group) });
             }
             ctx.steps.push({ method: 'POST', path: '/appAssetLibraryPlacementOrderingRequests', body: orderBody(['{createdPlacementIds}'], target, group) });
+            const note = '仅新建 CPP 后上传、放置或排序失败时回滚本次素材';
+            ctx.steps.push(
+                { method: 'GET', path: '/appCustomProductPages/{createdCppId}/appCustomProductPageVersions', body: null, note },
+                { method: 'GET', path: '/appCustomProductPageVersions/{versionId}/appCustomProductPageLocalizations', body: null, note },
+                { method: 'GET', path: '/appCustomProductPageLocalizations/{localizationId}/placements', body: null, note },
+                { method: 'DELETE', path: '/appAssetLibraryPlacements/{placementId}', body: null, note },
+                { method: 'DELETE', path: '/appCustomProductPages/{createdCppId}', body: null, note },
+                { method: 'DELETE', path: '/appAssetLibraryImages/{uploadedImageId}', body: null, note },
+            );
             return;
         }
+        if (!args.locale) ctx.steps.push({ method: 'GET', path: `/apps/${enc(args.appId)}`, body: null, note: '读取 primaryLocale' });
         ctx.steps.push({ method: 'POST', path: '/appCustomProductPages', body });
         const setBody = {
             data: {
@@ -916,7 +978,7 @@ async function runBatch(
 }
 
 export function writeNeedsRead(name: string, args: Record<string, unknown>): boolean {
-    if (['appstore_submit_for_review', 'appstore_cancel_review', 'appstore_submit_event'].includes(name)) return true;
+    if (args.onlyApp !== undefined || ['appstore_submit_for_review', 'appstore_cancel_review', 'appstore_submit_event', 'appstore_submit_cpp'].includes(name)) return true;
     if (name === 'appstore_upload_screenshots') return args.legacy === true && args.replaceExisting !== false;
     return new Set([
         'appstore_respond_to_review',

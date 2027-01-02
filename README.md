@@ -60,9 +60,11 @@ See [CLI usage](docs/cli-usage.md#app-asset-library-截图流程asc-api-451) for
 
 `version-localization update` and `batch-update` refuse any request that carries a `keywords` field unless you pass `--allow-keywords` (exit 2, nothing sent, dry-run included). To change only What's New / description / promotional text, send just those fields — don't send back whole records from `version-localization list`, or a stale snapshot will overwrite live keywords.
 
-### Review submissions (ASC API 4.5.1)
+### Review submissions and CPP deep links
 
-`ascli review-submission list --app-id <app-id>` shows active and past submissions with item summaries. `version submit`, `version cancel`, and `event submit` use Apple's `reviewSubmissions` and `reviewSubmissionItems` resources. They default to dry-run; execution requires `--yes --confirm <app-id>`. See [CLI usage](docs/cli-usage.md#审核提交与撤审asc-api-451).
+`ascli cpp set-deep-link <cpp-version-id> --deep-link <url>` previews a deep link change. Add `--yes` to save it and verify the value by reading it back.
+
+`ascli review-submission list --app-id <app-id>` shows active and past submissions with item summaries. `version submit`, `version cancel`, `cpp submit`, and `event submit` use Apple's `reviewSubmissions` and `reviewSubmissionItems` resources. They default to dry-run; execution requires `--yes --confirm <app-id>`. See [CLI usage](docs/cli-usage.md#cpp-深链提审与撤审).
 
 ## Prerequisites
 

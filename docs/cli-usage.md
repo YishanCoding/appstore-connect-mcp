@@ -1,6 +1,6 @@
 # ascli 用法
 
-`ascli` 是 App Store Connect 的一次性命令行入口，和 MCP 共用同一批工具定义。凭据只读环境变量：`APP_STORE_CONNECT_KEY_ID`、`APP_STORE_CONNECT_ISSUER_ID`、`APP_STORE_CONNECT_PRIVATE_KEY_PATH`（或 `APP_STORE_CONNECT_PRIVATE_KEY`）。用个人 Key（Individual API Key）时不设 `APP_STORE_CONNECT_ISSUER_ID`，JWT 自动改用 `sub: "user"`。
+`ascli` 是 App Store Connect 的一次性命令行入口，大部分命令复用 MCP 工具定义。仅 CLI 提供的命令在 `tools --json` 中标为 `mcp_tool: null`。凭据只读环境变量：`APP_STORE_CONNECT_KEY_ID`、`APP_STORE_CONNECT_ISSUER_ID`、`APP_STORE_CONNECT_PRIVATE_KEY_PATH`（或 `APP_STORE_CONNECT_PRIVATE_KEY`）。用个人 Key（Individual API Key）时不设 `APP_STORE_CONNECT_ISSUER_ID`，JWT 自动改用 `sub: "user"`。
 
 安装：
 
@@ -47,13 +47,103 @@ ascli smoke --output /tmp/ascli-smoke.json
 
 `review reply`、`version submit`、`user invite`、`event submit` 这几条不带 `--yes` 时是 dry-run。analytics 走本机已登录的 opencli 浏览器会话，不是公开 API。
 
-## 审核提交与撤审（ASC API 4.5.1）
+## 限定写入的 App
 
-`version submit` 和 `event submit` 先按 app 查可复用的 `READY_FOR_REVIEW` submission；没有时创建，再添加版本或活动 item，最后用 `submitted: true` 提交。`version cancel` 用 `canceled: true` PATCH 在审 submission。若自动查到零个或多个候选，会列出候选并拒绝写入。`review-submission list` 显示 ID、状态、平台、提交日期和 item 摘要。
+`--only-app <app-id>` 是可选的独立限制。可与 `--app-id` 或 `--app` 并用，不能替代必填的 App 参数或高风险命令的 `--confirm`。它们必须指向同一 App。命令会在写入前通过 GET 确认 App 或沿资源关系核对归属。查不到、归属冲突或不能读完就停止。预演也会执行这些读取，所以需要可用的只读访问。
 
-检查 dry-run 的 `steps` 后，执行时才加 `--yes --confirm <app-id>`。真实执行会向 Apple 送审或撤审；本仓库的自动测试只用本地 mock。
+| 支持的命令 | 验证内容 |
+|---|---|
+| `cpp create`、`event create`、`asset-library upload-image` | 指定的 App 存在且 ID 一致 |
+| `cpp update-promo`、`cpp set-deep-link`、`cpp submit` | 本地化或版本 → 产品页 → App |
+| `screenshot upload`、`creative-asset set` | 对应本地化的父资源及所属 App，包含旧截图流程、活动和实验素材 |
+| `placement create`、`placement order`、`placement delete` | 创建时分别查本地化和素材库中的图片，排序时逐项查本地化和组，删除时从 placement 反查本地化和关联图片归属 |
+| `event update`、`event submit`、`event-localization create`、`event-localization update` | 活动必须在该 App 的完整活动列表里，更新本地化时先查父活动 |
+| `version update-localization`、`version-localization create`、`app-info-localization update` | 对应版本或 App 信息的所属 App |
 
-依据：[Review submissions](https://developer.apple.com/documentation/appstoreconnectapi/review-submissions)、[Review submission items](https://developer.apple.com/documentation/appstoreconnectapi/review-submission-items)。
+例如 `ascli cpp update-promo "$LOCALE_ID" --promotional-text "Text" --only-app "$APP_ID"` 只预演。命令别名与规范名使用相同检查。不带 `--only-app` 时仍适用原有的确认要求。
+
+## CPP 深链、提审与撤审
+
+`cpp set-deep-link` 和 `cpp submit` 的位置参数都是 **产品页版本 ID**（`appCustomProductPageVersions`），请勿传产品页或本地化 ID。深链接受非空绝对 URI。执行时 PATCH 版本的 `deepLink`，再 GET 同一版本逐字核对。读回不符时会报错，前一次写入可能已生效。
+
+```bash
+# 预演。提交命令会读取目标、草稿、项目和指定的清单内容。
+ascli cpp set-deep-link "$CPP_VERSION_ID" --deep-link 'example://page' --only-app "$APP_ID"
+ascli cpp submit "$CPP_VERSION_ID" --app-id "$APP_ID" --only-app "$APP_ID" --expected @cpp.json
+ascli event submit "$EVENT_ID" --app-id "$APP_ID" --only-app "$APP_ID" --expected @event.json
+ascli review-submission list --app-id "$APP_ID"
+
+# 以下会写入，最后两条会送审。先核对预演，按需单独执行。
+ascli cpp set-deep-link "$CPP_VERSION_ID" --deep-link 'example://page' --only-app "$APP_ID" --yes
+ascli cpp submit "$CPP_VERSION_ID" --app-id "$APP_ID" --only-app "$APP_ID" --expected @cpp.json --yes --confirm "$APP_ID"
+ascli event submit "$EVENT_ID" --app-id "$APP_ID" --only-app "$APP_ID" --expected @event.json --yes --confirm "$APP_ID"
+```
+
+没有 `--yes` 时只输出预演。查看 `steps` 的 GET 和拟写请求，以及高风险命令的 `confirm_reads`。依赖新草稿 ID 的读取只列在计划中。两条提审命令执行时都需要 `--yes --confirm <app-id>`。即使省略 `--only-app` 和 `--expected`，也会验证目标归属并强制执行以下规则。
+
+1. 查该 App 的所有 `READY_FOR_REVIEW` 草稿。没有才创建，核对新草稿归属、状态和空项目列表后只加目标一项。已有唯一草稿且只含目标时直接复核，不重复添加。空草稿、混合草稿、目标不符、无法辨认或多个候选都报编号并停止。
+2. 提交前重新读草稿和全部项目，只有一项且类型、ID 与目标完全一致才 PATCH `submitted: true`。即使有 `--limit` 也读完分页。最后一次 GET 和 PATCH 之间没有原子锁，请避免并发修改。
+3. 创建冲突时只重新查询草稿编号供排查，绝不改用其他草稿。中断不自动删草稿。若创建未返回 ID 且无法查得，错误会标明编号未取得。提交请求发出后若响应异常，请先用 `review-submission list` 核实状态，勿直接重试。
+
+`review-submission list` 保留原有字段，项目新增 `appCustomProductPageVersionId`。以上单项目限制只适用于 CPP 和活动。`version submit` 仍按原逻辑选择可复用草稿，可能一并提交其他项目。`version cancel` 仍用 `canceled: true` 撤审。
+
+Apple [2025 年 9 月 10 日发布说明](https://developer.apple.com/help/app-store-connect/release-notes/)和[提审操作说明](https://developer.apple.com/help/app-store-connect/manage-submissions-to-app-review/submit-an-app)支持创建多份草稿。[创建接口](https://developer.apple.com/documentation/appstoreconnectapi/post-v1-reviewsubmissions)未明确保证已有同 App 的 `READY_FOR_REVIEW` 时每次 POST 都能成功。[同时在审的上限](https://developer.apple.com/help/app-store-connect/manage-submissions-to-app-review/overview-of-submitting-for-review)适用于已送审的提交。
+
+### 预期清单
+
+`cpp submit` 和 `event submit` 可带 `--expected @文件路径` 或 `--expected '<JSON 对象>'`。省略此参数会跳过内容比对。自动化调用应明确指定清单和 `--only-app`。从已核准的文案、排期、原始文件和上传回执制作清单。下面 ID、规格、尺寸与校验值均为示例。
+
+**cpp.json** 的 `targetId` 是产品页版本 ID。
+
+```json
+{
+  "targetId": "CV",
+  "fields": { "deepLink": "example://page" },
+  "localizations": {
+    "en-US": {
+      "fields": { "promotionalText": "Text" },
+      "placements": {
+        "GROUP": [
+          { "placementType": "APP_SCREENSHOT", "imageId": "A", "fileSize": 100, "specId": "S", "width": 20, "height": 40 },
+          { "placementType": "APP_SCREENSHOT", "imageId": "B", "fileSize": 120, "specId": "S", "width": 20, "height": 40 }
+        ]
+      },
+      "screenshots": { "APP_IPHONE_65": ["0123456789abcdef0123456789abcdef"] }
+    }
+  }
+}
+```
+
+**event.json** 的 `targetId` 是活动 ID。`territorySchedules` 使用 Apple 回读的完整数组，包括实际的时间字段和地区顺序。
+
+```json
+{
+  "targetId": "E",
+  "fields": {
+    "referenceName": "Sample", "badge": "CHALLENGE", "deepLink": "example://event",
+    "purchaseRequirement": null, "primaryLocale": "en-US", "priority": "NORMAL", "purpose": null,
+    "territorySchedules": [{ "territories": ["USA"] }]
+  },
+  "localizations": {
+    "en-US": {
+      "fields": { "name": "Name", "shortDescription": "Text", "longDescription": null },
+      "placements": {
+        "DEFAULT_PROFILE": [
+          { "placementType": "EVENT_CARD_ASSET", "imageId": "A", "fileSize": 100, "specId": "S", "width": 20, "height": 40 }
+        ]
+      },
+      "screenshots": {
+        "EVENT_DETAILS_PAGE": [{ "imageId": "OLD", "fileSize": 80, "width": 30, "height": 60 }]
+      }
+    }
+  }
+}
+```
+
+- 两份示例列出全部固定字段。未设置的可选属性填 `null`，缺少图片组填 `{}`，保留每个语言的 `fields`、`placements`、`screenshots`。若活动本地化另有 `promotionalText` 返回，也必须在该语言的 `fields` 里写明。不比较审核状态、历史排期、版本号、页面名、搜索关键词或独立旧视频资源。
+- `placements` 以 `placementGroup` 分组，数组按 [placementGroupPosition 返回的显示顺序](https://developer.apple.com/documentation/appstoreconnectapi/placing-assets-on-your-app-store-surfaces)填写。每张图都核对位置类型、图片 ID、文件字节数、规格 ID 和像素宽高。无法核实图片、出现视频 placement、重复语言或分页不完整都会停止。
+- `screenshots` 来自旧接口，也要核对。[旧 CPP 截图](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-appscreenshotsets-_id_-appscreenshots)按 `screenshotDisplayType` 分组，依次填原文件 [sourceFileChecksum](https://developer.apple.com/documentation/appstoreconnectapi/uploading-assets-to-app-store-connect)（32 位小写十六进制 MD5）。[素材库图片](https://developer.apple.com/documentation/appstoreconnectapi/uploading-and-managing-image-assets)和[旧活动图](https://developer.apple.com/documentation/appstoreconnectapi/appeventscreenshot/attributes-data.dictionary)没有可比的原文件校验值。旧活动图按 `appEventAssetType` 分组，依次核对图片 ID、字节数和像素宽高。ID 和元数据可识别资源替换，无法证明原始字节相同。
+- 首次写入前和最终项目复核前各读一次。严格比较完整键集合、值、类型和数组顺序。多余或缺少的语言、字段、图片都会在 stderr 列出差异路径。首次不符时零写入，第二次不符时不发提交 PATCH，已建草稿保留。
 
 ## 创意素材（Creative Assets，ASC API 4.5.1）
 
@@ -111,7 +201,7 @@ ascli cpp create --app-id <app-id> --name 'Campaign' --promotional-text 'Text' -
 
 `screenshot upload --replace-existing true` 会先处理新图片，再移除该 group 的旧 placement，随后放置并排序新截图；执行时需 `--yes --confirm <app-id>`。不带该 flag 时，旧 placement 保留，新截图排在后面。预览视频只读；本命令不上传视频。旧截图集仅通过 `screenshot upload --legacy --screenshot-display-type <old-type>` 使用；`screenshot-set list/delete` 仍可调用，但都会输出 deprecated 提示。
 
-`cpp create` 在创建前读取 Apple reference data，校验 group 与 `CUSTOM_PRODUCT_PAGES` 的每组截图上限，再上传图片、创建 CPP 本地化 placement 并排序。默认 group 对应旧 `APP_IPHONE_65`；可用 `--placement-group` 选择其他合法 group。输出包含 `uploaded` 和 `createdPlacementIds`。`cpp create --legacy` 才走已弃用的截图集流程，输出仍包含 `screenshotSetId`。已有 CPP 可用上面的 `screenshot upload --app-custom-product-page-localization-id` 追加；替换旧截图用 `--replace-existing true --yes --confirm <app-id>`，会删除该 group 的旧 placement。
+`cpp create` 在创建前读取 Apple reference data，校验 group 与 `CUSTOM_PRODUCT_PAGES` 的每组截图上限，再上传图片、创建 CPP 本地化 placement 并排序。默认 group 对应旧 `APP_IPHONE_65`；可用 `--placement-group` 选择其他合法 group。输出包含 `uploaded` 和 `createdPlacementIds`。若新建 CPP 后上传、放置或排序失败，会尝试回滚本次创建的 placement、CPP 和已上传图片。预演中的相关 DELETE 步骤仅供失败时使用。`cpp create --legacy` 才走已弃用的截图集流程，输出仍包含 `screenshotSetId`。已有 CPP 可用上面的 `screenshot upload --app-custom-product-page-localization-id` 追加；替换旧截图用 `--replace-existing true --yes --confirm <app-id>`，会删除该 group 的旧 placement。
 
 `user invite` 和 `user update-roles` 不再接受 `ACCESS_TO_REPORTS`。Apple 已弃用此附加权限；按实际报表需要选择 `FINANCE`（财务报表）或 `SALES`（销售与分析），两者均不是一对一替代。
 
@@ -119,7 +209,12 @@ ascli cpp create --app-id <app-id> --name 'Campaign' --promotional-text 'Text' -
 
 全局 flag：`--format json|ndjson|table`、`--fields a,b.c`、`--limit N`、`--all`、`--verbose`、`--query`、`--body`（内联 JSON 或 `@file`）。`--all` 跟随 `links.next`；同时给 `--limit` 时，`--limit` 是条数上限。
 
-退出码：0 成功（含 dry-run），2 用法或 `--confirm` 不匹配，3 API 错误，4 缺凭据。
+| 退出码 | 含义 |
+|---|---|
+| 0 | 成功或预演成功，预演输出含 `dry_run: true` |
+| 2 | 参数错误、清单无法解析、缺少确认或归属检查拒绝。CPP 和活动提审确认目标属于其他 App 时，即使未带 `--only-app` 也退 2 |
+| 3 | 提审目标不存在（404）、API 或网络错误、数据不完整、草稿不安全、清单差异、深链回读不符等，可能已有部分写入 |
+| 4 | 凭据缺失或 HTTP 401，若在写入后发生也要核实状态 |
 
 ## 已知问题
 

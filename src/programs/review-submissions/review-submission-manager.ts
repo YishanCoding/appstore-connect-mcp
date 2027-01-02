@@ -1,7 +1,11 @@
+import type { SingleKind } from './resources.js';
+import { itemInclude, submitSingle } from './single-item.js';
+
 export interface ReviewSubmissionPort {
     preview?: boolean;
     get<T = any>(path: string, params?: Record<string, unknown>): Promise<T>;
-    getAllPages<T = any>(path: string, params?: Record<string, unknown>): Promise<T[]>;
+    getAllPages<T = any>(path: string, params?: Record<string, unknown>, options?: { strict?: boolean }): Promise<T[]>;
+    planRead?(path: string, params: Record<string, unknown>, note: string): void;
     post<T = any>(path: string, body: unknown): Promise<T>;
     patch<T = any>(path: string, body: unknown): Promise<T>;
 }
@@ -20,8 +24,8 @@ export class ReviewSubmissionManager {
         return this.port.getAllPages<Resource>('/reviewSubmissions', params);
     }
 
-    private async items(id: string): Promise<Resource[]> {
-        return this.port.getAllPages<Resource>(`/reviewSubmissions/${enc(id)}/items`, { include: 'appStoreVersion,appEvent', limit: 200 });
+    private async items(id: string, include = 'appStoreVersion,appEvent'): Promise<Resource[]> {
+        return this.port.getAllPages<Resource>(`/reviewSubmissions/${enc(id)}/items`, { include, limit: 200 });
     }
 
     async list(appId: string) {
@@ -31,30 +35,29 @@ export class ReviewSubmissionManager {
             state: row.attributes?.state,
             platform: row.attributes?.platform,
             submittedDate: row.attributes?.submittedDate,
-            items: (await this.items(row.id)).map((item) => ({
+            items: (await this.items(row.id, itemInclude)).map((item) => ({
                 id: item.id,
                 state: item.attributes?.state,
                 appStoreVersionId: item.relationships?.appStoreVersion?.data?.id,
                 appEventId: item.relationships?.appEvent?.data?.id,
+                appCustomProductPageVersionId: item.relationships?.appCustomProductPageVersion?.data?.id,
             })),
         })));
     }
 
-    private async target(kind: 'appStoreVersion' | 'appEvent', targetId: string, appId?: string) {
-        if (kind === 'appStoreVersion') {
-            const response = await this.port.get<{ data: Resource }>(`/appStoreVersions/${enc(targetId)}`, { include: 'app' });
-            const owned = response.data.relationships?.app?.data?.id;
-            if (!owned || (appId && appId !== owned)) throw new Error(`版本 ${targetId} 不属于 app ${appId ?? '(unknown)'}`);
-            return { appId: owned as string, platform: response.data.attributes?.platform as string | undefined };
-        }
-        if (!appId) throw new Error('活动提交需要 --app-id <app-id>');
-        const events = await this.port.getAllPages<Resource>(`/apps/${enc(appId)}/appEvents`, { limit: 200 });
-        if (!events.some((event) => event.id === targetId)) throw new Error(`活动 ${targetId} 不属于 app ${appId}`);
-        return { appId, platform: undefined };
+    private async versionTarget(targetId: string, appId?: string) {
+        const response = await this.port.get<{ data: Resource }>(`/appStoreVersions/${enc(targetId)}`, { include: 'app' });
+        const owned = response.data.relationships?.app?.data?.id;
+        if (!owned || (appId && appId !== owned)) throw new Error(`版本 ${targetId} 不属于 app ${appId ?? '(unknown)'}`);
+        return { appId: owned as string, platform: response.data.attributes?.platform as string | undefined };
     }
 
-    async submit(kind: 'appStoreVersion' | 'appEvent', targetId: string, appId?: string) {
-        const target = await this.target(kind, targetId, appId);
+    async submit(kind: 'appStoreVersion' | SingleKind, targetId: string, appId?: string, expected?: unknown) {
+        if (kind !== 'appStoreVersion') {
+            if (!appId) throw new Error('提审需要 --app-id <app-id>');
+            return submitSingle(this.port, kind, targetId, appId, expected);
+        }
+        const target = await this.versionTarget(targetId, appId);
         const ready = await this.submissions(target.appId, 'READY_FOR_REVIEW', target.platform);
         if (ready.length > 1) throw new Error(`多个可复用 reviewSubmission：${ready.map((row) => row.id).join(', ')}`);
         let submissionId = ready[0]?.id;
@@ -75,7 +78,7 @@ export class ReviewSubmissionManager {
             await this.port.post('/reviewSubmissionItems', {
                 data: { type: 'reviewSubmissionItems', relationships: {
                     reviewSubmission: { data: { type: 'reviewSubmissions', id: submissionId } },
-                    [kind]: { data: { type: kind === 'appEvent' ? 'appEvents' : 'appStoreVersions', id: targetId } },
+                    [kind]: { data: { type: 'appStoreVersions', id: targetId } },
                 } },
             });
         }
@@ -88,7 +91,7 @@ export class ReviewSubmissionManager {
     async resolveCancel(options: { reviewSubmissionId?: string; versionId?: string; appId?: string }) {
         const { reviewSubmissionId, versionId } = options;
         let appId = options.appId;
-        if (versionId) appId = (await this.target('appStoreVersion', versionId, appId)).appId;
+        if (versionId) appId = (await this.versionTarget(versionId, appId)).appId;
         if (reviewSubmissionId) {
             const response = await this.port.get<{ data: Resource }>(`/reviewSubmissions/${enc(reviewSubmissionId)}`, { include: 'app' });
             const actual = response.data.relationships?.app?.data?.id;

@@ -200,6 +200,13 @@ export const TOOL_META: Record<string, ToolMeta> = {
         resourceType: 'appCustomProductPageLocalizations',
         attrKeys: ['promotionalText'],
     }),
+    appstore_set_cpp_deep_link: write('cpp set-deep-link', {
+        idParam: 'cppVersionId', method: 'PATCH', path: '/appCustomProductPageVersions/{cppVersionId}',
+        resourceType: 'appCustomProductPageVersions', attrKeys: ['deepLink'],
+    }),
+    appstore_submit_cpp: high('cpp submit', {
+        idParam: 'cppVersionId', method: 'PATCH', path: '/reviewSubmissions/{reviewSubmissionId}', resourceType: 'reviewSubmissions',
+    }),
     appstore_delete_cpp: high('cpp delete', {
         idParam: 'cppId',
         method: 'DELETE',
